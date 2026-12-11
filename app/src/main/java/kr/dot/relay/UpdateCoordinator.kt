@@ -48,6 +48,9 @@ internal object UpdateCoordinator {
     ): T {
         check(operations.tryLock()) { "다른 업데이트 작업이 진행 중입니다." }
         try {
+            if (phase == Phase.DOWNLOADING && hasPendingApk(context)) {
+                error("대기 중인 Android 설치를 먼저 끝내 주세요.")
+            }
             if (mutation) {
                 exclusiveMutation = true
                 if (hasPendingApk(context) || adbBusy()) {
@@ -109,6 +112,12 @@ internal object UpdateCoordinator {
         val p = policy(context)
         p.prefs.edit().remove(SESSION).remove(INSTALL_VERSION).apply()
         p.setInstall(message)
+        if (result == PackageInstaller.STATUS_SUCCESS) {
+            staging(context).delete()
+            File(context.cacheDir,"verified-relay-apk").listFiles()?.filter {
+                it.name.startsWith("relay-") && it.name.endsWith(".apk")
+            }?.forEach { it.delete() }
+        }
         record(context,if (result == PackageInstaller.STATUS_SUCCESS) Phase.COMMITTED else Phase.FAILED,
             if (result == PackageInstaller.STATUS_SUCCESS) "Android가 설치 성공을 보고함" else "Android 설치 결과 $result")
     }
