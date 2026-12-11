@@ -29,8 +29,20 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
-      - name: Verify Android SDK components
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Install verified SDK Platform 35 and Build Tools 35.0.0
+        run: |
+          sdk="$RUNNER_TEMP/relay-android-sdk"
+          mkdir -p "$sdk/platforms" "$sdk/build-tools"
+          curl -fL --retry 3 https://dl.google.com/android/repository/platform-35_r02.zip -o "$RUNNER_TEMP/platform.zip"
+          curl -fL --retry 3 https://dl.google.com/android/repository/build-tools_r35_linux.zip -o "$RUNNER_TEMP/build-tools.zip"
+          printf '%s  %s\n' 0bb560a90a7a2cbd0dd8348224d518b638fe7949 "$RUNNER_TEMP/platform.zip" | sha1sum -c -
+          printf '%s  %s\n' 2cfaa0bbb2336e9ec18ed3ecea84fa2e2af607bc "$RUNNER_TEMP/build-tools.zip" | sha1sum -c -
+          unzip -q "$RUNNER_TEMP/platform.zip" -d "$sdk/platforms"
+          unzip -q "$RUNNER_TEMP/build-tools.zip" -d "$sdk/build-tools"
+          mv "$sdk/build-tools/android-15" "$sdk/build-tools/35.0.0"
+          test -f "$sdk/platforms/android-35/android.jar"
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - name: Unit tests, Android Lint and APK
         run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Verify APK signature and checksum
