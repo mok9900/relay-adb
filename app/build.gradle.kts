@@ -3,17 +3,39 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+val releaseIdentity = groovy.json.JsonSlurper().parse(rootProject.file("distribution/version.json")) as Map<*, *>
+val appBaseId = releaseIdentity["applicationId"].toString()
+val releaseCode = releaseIdentity["versionCode"].toString().toInt()
+val releaseName = releaseIdentity["versionName"].toString()
+val gitRevision = providers.environmentVariable("RELAY_GIT_SHA")
+    .orElse(providers.environmentVariable("GITHUB_SHA")).orElse("0".repeat(40)).get()
+require(gitRevision.matches(Regex("[0-9a-f]{40}"))) { "Release Git SHA must have 40 lowercase hex digits" }
+val relayParallel = providers.gradleProperty("relayParallel").orNull == "true"
+
 android {
     namespace = "kr.dot.relay"
     compileSdk = 35
     defaultConfig {
-        applicationId = "kr.dot.relay"
+        applicationId = if (relayParallel) "$appBaseId.parallel" else appBaseId
+        manifestPlaceholders["relayAppLabel"] = if (relayParallel) "Relay ADB · 병행 테스트" else "Relay ADB"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = releaseCode
+        versionName = releaseName
+        buildConfigField("String", "RELAY_GIT_SHA", "\"$gitRevision\"")
+        buildConfigField("String", "RELAY_BUILD_ID", "\"${if (relayParallel) "relay-parallel" else "relay"}-$releaseCode-$gitRevision\"")
+        buildConfigField("String", "RELAY_ADB_ENGINE", "\"${releaseIdentity["adbEngine"]}\"")
+        buildConfigField("String", "RELAY_RELEASE_CHANNEL", "\"${releaseIdentity["releaseChannel"]}\"")
+        @Suppress("UNCHECKED_CAST")
+        val included = (releaseIdentity["includedFixIds"] as List<String>).joinToString(",")
+        buildConfigField("String", "RELAY_INCLUDED_FIXES", "\"$included\"")
+        mapOf(
+            "RELAY_RELEASE_SEQUENCE" to "releaseSequence", "RELAY_HOTFIX_ENGINE" to "hotfixEngine",
+            "RELAY_CONFIG_SCHEMA" to "configSchema", "RELAY_DB_SCHEMA" to "databaseSchema",
+            "RELAY_MIGRATION" to "migration"
+        ).forEach { (field, json) -> buildConfigField("int", field, releaseIdentity[json].toString()) }
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

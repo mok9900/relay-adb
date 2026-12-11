@@ -3,3 +3,10 @@
 build/
 local.properties
 *.jks
+
+# Local signing materials and test caches
+*.p12
+*.keystore
+*.pem
+.env
+__pycache__/

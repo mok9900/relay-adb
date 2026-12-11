@@ -1,0 +1,323 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mok9900/relay-adb/schema/update-v2",
+  "title": "Relay ADB update v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "sequence",
+    "channel",
+    "published",
+    "expires",
+    "changes",
+    "fixes",
+    "compatibility",
+    "requiresReconnect",
+    "settings",
+    "apk",
+    "generation",
+    "revision",
+    "supersedes",
+    "targetBuild"
+  ],
+  "properties": {
+    "schema": {
+      "const": 2
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "channel": {
+      "enum": [
+        "STABLE",
+        "BETA",
+        "NIGHTLY",
+        "EMERGENCY"
+      ]
+    },
+    "published": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "changes": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 3500
+    },
+    "fixes": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+      },
+      "minItems": 1
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "minAppCode",
+        "maxAppCode",
+        "minApi",
+        "maxApi",
+        "manufacturers",
+        "models",
+        "oneUi"
+      ],
+      "properties": {
+        "minAppCode": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "maxAppCode": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "minApi": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 1000
+        },
+        "maxApi": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 1000
+        },
+        "manufacturers": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "models": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "oneUi": {
+          "type": "null"
+        }
+      }
+    },
+    "requiresReconnect": {
+      "type": "boolean"
+    },
+    "settings": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "connectTimeoutSeconds",
+            "discoveryMillis",
+            "preferIpv6",
+            "logLines"
+          ],
+          "properties": {
+            "connectTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 4,
+              "maximum": 30
+            },
+            "discoveryMillis": {
+              "type": "integer",
+              "minimum": 2000,
+              "maximum": 20000
+            },
+            "preferIpv6": {
+              "type": "boolean"
+            },
+            "logLines": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 500
+            }
+          }
+        }
+      ]
+    },
+    "apk": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tag",
+            "asset",
+            "versionCode",
+            "versionName",
+            "bytes",
+            "sha256",
+            "certificateSha256"
+          ],
+          "properties": {
+            "tag": {
+              "type": "string",
+              "pattern": "^v[0-9][0-9A-Za-z._-]{0,78}$"
+            },
+            "asset": {
+              "type": "string",
+              "pattern": "^Relay-ADB(?:-[0-9A-Za-z._-]+)?\\.apk$",
+              "maxLength": 100
+            },
+            "versionCode": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9223372036854775807
+            },
+            "versionName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 157286400
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "certificateSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "supersedes": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+      }
+    },
+    "targetBuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adbEngine",
+        "apkSha256",
+        "buildId",
+        "certificateSha256",
+        "configSchema",
+        "databaseSchema",
+        "defaultsSha256",
+        "gitSha",
+        "hotfixEngine",
+        "migration",
+        "applicationId"
+      ],
+      "properties": {
+        "buildId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,95}$"
+        },
+        "gitSha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "apkSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "certificateSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "defaultsSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "adbEngine": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+        },
+        "hotfixEngine": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "configSchema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "databaseSchema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "migration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "applicationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+$"
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "settings": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "apk": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

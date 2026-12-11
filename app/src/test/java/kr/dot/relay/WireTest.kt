@@ -18,7 +18,7 @@ class WireTest {
     }
     @Test fun externalAndAmbiguousHostsReject() {
         listOf("8.8.8.8", "172.32.1.1", "127.001.0.1", "127.0.0.1/path",
-            "127.0.0.1:5555", "0.0.0.0", "localhost", "::1").forEach { bad ->
+            "127.0.0.1:5555", "0.0.0.0", "localhost", "2001:db8::1").forEach { bad ->
             assertThrows(IllegalArgumentException::class.java) { Endpoint.parse(bad, "55") }
         }
     }

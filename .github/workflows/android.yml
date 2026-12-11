@@ -2,12 +2,11 @@ name: Android build and tests
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
-      publish_preview:
-        description: 'Publish this verified debug build as the v0.1.0-preview GitHub prerelease'
+      publish_signed:
+        description: 'Publish with the pinned release certificate (requires repository signing secrets)'
         type: boolean
         default: false
 permissions:
@@ -43,14 +42,33 @@ jobs:
           test -f "$sdk/platforms/android-35/android.jar"
           test -x "$sdk/build-tools/35.0.0/apksigner"
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
-      - name: Unit tests, Android Lint and APK
-        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-      - name: Verify APK signature and checksum
+      - name: Unit tests, Android Lint and release APK build
+        run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+      - name: Sign APK with the provisioned, pinned release key
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
+        env:
+          RELAY_APK_KEYSTORE_B64: ${{ secrets.RELAY_APK_KEYSTORE_B64 }}
+          RELAY_APK_KEYSTORE_PASSWORD: ${{ secrets.RELAY_APK_KEYSTORE_PASSWORD }}
         run: |
+          : "${RELAY_APK_KEYSTORE_B64:?Configure the persistent release keystore secret first}"
+          : "${RELAY_APK_KEYSTORE_PASSWORD:?Configure the release keystore password secret first}"
+          umask 077
+          ks="$RUNNER_TEMP/relay-release.p12"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$RELAY_APK_KEYSTORE_B64" | base64 -d > "$ks"
           mkdir -p delivery
-          cp app/build/outputs/apk/debug/app-debug.apk delivery/Relay-ADB-preview.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs delivery/Relay-ADB-preview.apk | tee delivery/signature.txt
-          ( cd delivery && sha256sum Relay-ADB-preview.apk > SHA256SUMS )
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          "$bt/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/relay-aligned.apk"
+          "$bt/apksigner" sign --ks-type PKCS12 --ks "$ks" --ks-key-alias relay --ks-pass env:RELAY_APK_KEYSTORE_PASSWORD --out delivery/Relay-ADB.apk "$RUNNER_TEMP/relay-aligned.apk"
+          "$bt/apksigner" verify --verbose --print-certs delivery/Relay-ADB.apk | tee delivery/signature.txt
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' delivery/signature.txt)"
+          expected="$(tr -d '\r\n' < distribution/apk-signer-sha256.txt)"
+          test "$actual" = "$expected"
+          ( cd delivery && sha256sum Relay-ADB.apk > SHA256SUMS )
+          digest="$(cut -d ' ' -f 1 delivery/SHA256SUMS)"
+          apk_bytes="$(stat -c%s delivery/Relay-ADB.apk)"
+          jq --arg git "$GITHUB_SHA" --arg sha "$digest" --arg cert "$actual" --argjson bytes "$apk_bytes" \
+            '. + {gitSha: $git, buildId: ("relay-" + (.versionCode|tostring) + "-" + $git), apkSha256: $sha, certificateSha256: $cert, apkBytes: $bytes}' distribution/version.json > delivery/build.json
       - name: Upload verification reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -61,30 +79,51 @@ jobs:
             app/build/reports/lint-results-debug.*
           if-no-files-found: ignore
           retention-days: 14
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Archive unsigned build (not installable)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: relay-preview-apk
+          name: relay-ci-unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload pinned-cert distribution
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: relay-signed-release
           path: delivery/
           if-no-files-found: error
           retention-days: 14
   prerelease:
-    if: github.ref == 'refs/tags/v0.1.0-preview' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_preview)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
     needs: build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: relay-release-coordinator
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: relay-preview-apk
+          name: relay-signed-release
           path: delivery
-      - name: Publish explicitly tagged test preview
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag_args=(--target "$GITHUB_SHA")
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag_args=(--verify-tag); fi
           ( cd delivery && sha256sum -c SHA256SUMS )
-          gh release create v0.1.0-preview delivery/* --repo "$GITHUB_REPOSITORY" "${tag_args[@]}" --prerelease \
-            --title 'Relay ADB 0.1.0 Preview' \
-            --notes 'Debug-signed test build, not production. Android API 30+. Unit tests, lint, APK creation and signature verification are required gates. Physical-device pairing is not certified.'
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          test "$latest" = "$GITHUB_SHA"
+          test "$(jq -r '.gitSha' delivery/build.json)" = "$GITHUB_SHA"
+          code="$(jq -er '.versionCode | select(type == "number")' delivery/build.json)"
+          name="$(jq -er '.versionName | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' delivery/build.json)"
+          test "$code" -gt 1
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq             '.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' > "$RUNNER_TEMP/relay-prior-tags"
+          while IFS= read -r tag; do
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern build.json --output "$RUNNER_TEMP/prior-build.json" --clobber
+            prior="$(jq -er '.versionCode | select(type == "number")' "$RUNNER_TEMP/prior-build.json")"
+            test "$code" -gt "$prior"
+          done < "$RUNNER_TEMP/relay-prior-tags"
+          gh release create "v$name" delivery/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Relay ADB $name" --notes 'Signed baseline. Earlier debug signatures cannot be upgraded in place. Build metadata, APK integrity and signing certificate accompany this release.'

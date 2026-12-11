@@ -1,0 +1,62 @@
+name: Validate and publish signed Relay data updates
+on:
+  push:
+    branches: [main]
+    paths: ['updates/**', '.github/workflows/hotfix.yml', 'app/src/main/assets/updates/public-key.der']
+  pull_request:
+    paths: ['updates/**', '.github/workflows/hotfix.yml', 'app/src/main/assets/updates/public-key.der']
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Signed data channel
+        type: choice
+        options: [stable, beta, nightly, emergency]
+        default: emergency
+      target_release:
+        description: Exact released APK tag for this manifest (e.g. v0.2.0)
+        required: true
+        type: string
+      publish:
+        description: Approve publishing after exact-build validation
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate schema, publisher syntax and negative fixtures
+        run: |
+          python3 -m unittest discover -s updates -p 'test_*.py'
+          python3 updates/validate.py updates/examples/stable-build-bound.json
+          bash -n updates/publish.sh
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: relay-release-coordinator
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Require a successful Android build for this exact revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/android.yml/runs?head_sha=$GITHUB_SHA&status=success"             --jq '.workflow_runs | length' | grep -Eq '^[1-9][0-9]*$'
+      - name: Publish an immutable revision, then advance the signed index object
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAY_UPDATE_KEY_PEM_B64: ${{ secrets.RELAY_UPDATE_KEY_PEM_B64 }}
+          RELAY_CHANNEL: ${{ inputs.channel }}
+          RELAY_TARGET_RELEASE: ${{ inputs.target_release }}
+        run: bash updates/publish.sh "$RELAY_CHANNEL" "$RELAY_TARGET_RELEASE"

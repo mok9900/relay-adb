@@ -2,6 +2,7 @@ package kr.dot.relay
 
 import android.app.Application
 import android.content.Context
+import android.os.Build
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import androidx.compose.runtime.*
@@ -11,9 +12,28 @@ import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.*
 import java.io.IOException
 import java.io.InputStreamReader
+import java.net.InetSocketAddress
+import java.net.Socket
+import javax.net.ssl.SSLException
 
 data class Device(val endpoint: Endpoint, val model: String, val release: String, val sdk: String, val patch: String, val user: Int, val identity: String)
 data class Discovery(val name: String, val type: String, val endpoint: Endpoint)
+data class Probe(val endpoint: Endpoint, val reachable: Boolean, val detail: String)
+data class ConnectionDiagnosis(
+    val input: String = "", val addresses: List<InterfaceAddress> = emptyList(),
+    val iface: String = "—", val pairingPort: Int? = null, val connectPort: Int? = null,
+    val tcp: String = "미측정", val tls: String = "미측정", val pairing: String = "미측정",
+    val auth: String = "미측정", val protocol: String = "미측정",
+    val stage: String = "대기", val raw: String = ""
+)
+private class StageError(val stage: String, cause: Exception) : IOException(cause.message, cause)
+private fun safeError(error: Throwable, code: String? = null): String =
+    generateSequence(error) { it.cause?.takeIf { x -> x !== it } }.take(4).joinToString(" → ") {
+        val msg = it.message.orEmpty().replace(Regex("[\\p{Cntrl}]"), " ")
+        val redacted = if (code.isNullOrBlank()) msg else msg.replace(code, "[redacted]")
+        it.javaClass.simpleName + if (redacted.isBlank()) "" else ": " + redacted.take(320)
+    }
+
 internal class RelayModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("relay", Context.MODE_PRIVATE)
     var expert by mutableStateOf(prefs.getBoolean("expert", false)); private set
@@ -26,6 +46,15 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf(""); private set
     var findings by mutableStateOf<List<Discovery>>(emptyList()); private set
     var scanning by mutableStateOf(false); private set
+    private val networks = LocalNetworks(app)
+    private val compatibility = HotfixStore(app)
+    private var connectionFailures = 0
+    private var pairingEndpoint: Endpoint? = null
+    var addresses by mutableStateOf<List<InterfaceAddress>>(emptyList()); private set
+    var probes by mutableStateOf<List<Probe>>(emptyList()); private set
+    var diagnosis by mutableStateOf(ConnectionDiagnosis()); private set
+    var autoEndpoint by mutableStateOf<Endpoint?>(null); private set
+    private var discoveryEpoch = 0L
     private var generation = 0L
     private var transport: Transport? = null
     private var pty: AdbStream? = null
@@ -42,6 +71,10 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     fun showStatus(message: String) { status = message }
     private fun <T> task(label: String, job: () -> T, commit: (T) -> Unit) {
         if (busy) return
+        if (UpdateCoordinator.blocksAdb(getApplication())) {
+            status = "업데이트 적용 또는 Android 설치 요청을 먼저 끝내세요."
+            return
+        }
         busy = true
         status = label
         val ticket = generation
@@ -60,32 +93,138 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
             } finally { if (ticket == generation) busy = false }
         }
     }
-    fun pair(endpoint: Endpoint, code: String) {
+    fun readAddresses() {
+        viewModelScope.launch { addresses = withContext(Dispatchers.IO) { networks.snapshot() } }
+    }
+    fun resolve(host: String, port: String): Endpoint = networks.check(host, port)
+    fun reportInputError(host: String, pairingInput: String, connectInput: String, e: Exception) {
+        diagnosis = ConnectionDiagnosis(host, networks.snapshot(), pairingPort = pairingInput.toIntOrNull(),
+            connectPort = connectInput.toIntOrNull(), stage = "입력 검증 / Address policy", raw = safeError(e))
+        showStatus(e.message.orEmpty())
+    }
+    private fun recheck(endpoint: Endpoint): Endpoint =
+        networks.check(endpoint.host, endpoint.port.toString(), endpoint.scope == AddressScope.MANUAL_LAN)
+
+    private fun probe(endpoint: Endpoint, timeoutMillis: Int = 850) {
+        val checked = recheck(endpoint)
+        require(checked.scope != AddressScope.MANUAL_LAN) { "Own-device checks only." }
+        Socket().use { it.connect(InetSocketAddress(checked.socketAddress(), checked.port), timeoutMillis) }
+    }
+
+    fun checkCandidates(input: String, pairInput: String, rawPort: String) {
+        val n = rawPort.toIntOrNull()
+        if (n == null || n !in 1..65535 || n == pairingEndpoint?.port || n == pairInput.toIntOrNull()) {
+            showStatus("페어링 포트와 다른 ADB 연결 포트를 입력하세요.")
+            return
+        }
+        task("같은 기기 주소의 TCP 연결 확인 중…", {
+            val own = networks.snapshot()
+            val hosts = listOf("127.0.0.1", "::1") + own.map { it.host.substringBefore('%') +
+                if (it.host.substringBefore('%').startsWith("fe80:", true)) "%${it.iface}" else "" }
+            val preferV6 = compatibility.settings().preferIpv6
+            val checks = hosts.mapNotNull { h ->
+                runCatching { Endpoint.parse(h, n.toString(), own, false) }.getOrNull()
+            }.distinctBy { it.host }.sortedBy {
+                if (preferV6) ':' !in it.host else ':' in it.host
+            }.take(8).map { e ->
+                val result = runCatching { probe(e) }
+                Probe(e, result.isSuccess, result.exceptionOrNull()?.let { safeError(it) } ?: "TCP만 응답 (ADB 인증 미확인)")
+            }
+            own to checks
+        }) { (own, checks) ->
+            addresses = own; probes = checks
+            diagnosis = ConnectionDiagnosis(input, own, pairingPort = pairInput.toIntOrNull(), connectPort = n,
+                tcp = "${checks.count { it.reachable }}/${checks.size} 응답", stage = "동일 기기 TCP 확인")
+            status = "TCP 응답은 무선 ADB 인증 성공을 뜻하지 않습니다."
+        }
+    }
+
+    fun pair(endpoint: Endpoint, code: String, autoConnect: Boolean) {
         if (!code.matches(Regex("[0-9]{6}"))) { status = "6자리 코드를 입력하세요 / Enter six digits."; return }
         if (device != null) { status = "Disconnect the active device first."; return }
+        diagnosis = ConnectionDiagnosis(endpoint.host, networks.snapshot(), endpoint.iface ?: "—", endpoint.port,
+            stage = "페어링 / TLS + SPAKE2")
         task("Pairing…", {
             try {
-                if (!connectable().pair(endpoint.host, endpoint.port, code)) throw IOException("Pairing rejected.")
-            } catch (e: Exception) {
-                // The library may echo protocol inputs in exception detail; never display the pairing code.
-                throw IOException("페어링 실패 / Pairing failed (${e.javaClass.simpleName}). 포트와 코드의 유효 시간을 확인하세요.")
+                val checked = recheck(endpoint)
+                if (!connectable().pair(checked.host, checked.port, code)) throw IOException("Pairing rejected.")
+                ""
+            } catch (e: Exception) { safeError(e, code) }
+        }) { error ->
+            if (error.isNotEmpty()) {
+                diagnosis = diagnosis.copy(pairing = "실패", stage = "페어링/TLS/SPAKE2 (세부 단계 미노출)", raw = error)
+                status = "페어링 실패: 최신 코드를 켠 상태에서 포트와 만료 여부를 확인하세요."
+            } else {
+                pairingEndpoint = endpoint
+                diagnosis = diagnosis.copy(tcp = "페어링 흐름 내에서 완료", tls = "페어링 TLS 완료",
+                    pairing = "SPAKE2 페어링 완료", stage = "별도 연결 포트 탐색")
+                status = "페어링 완료. 별도 연결 포트를 찾는 중…"
+                discover(false, if (autoConnect && endpoint.scope != AddressScope.MANUAL_LAN) endpoint else null)
             }
-        }) { status = "페어링 완료 / Paired. 이제 연결 포트를 사용하세요 / Now use the connection port." }
+        }
     }
+
     fun connect(endpoint: Endpoint) {
         if (device != null) { status = "Disconnect the active device first."; return }
+        if (!ConnectionPlan(pairingEndpoint, endpoint).eligible(endpoint)) {
+            status = "페어링 포트는 연결에 사용할 수 없습니다."
+            diagnosis = diagnosis.copy(connectPort = endpoint.port, stage = "연결 포트 검증", raw = status)
+            return
+        }
+        val initial = ConnectionDiagnosis(endpoint.host, networks.snapshot(), endpoint.iface ?: "—",
+            pairingEndpoint?.port, endpoint.port, pairing = diagnosis.pairing, stage = "연결 준비")
+        diagnosis = initial
         task("Connecting to $endpoint…", {
-            val t = connectable()
+            var d = initial
+            var t: Transport? = null
+            val timeout = compatibility.settings().connectTimeoutSeconds
             try {
-                if (!t.connect(endpoint.host, endpoint.port)) throw IOException("ADB authentication/connection did not complete.")
-                val result = t.run("id; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.version.security_patch; am get-current-user")
+                val checked = recheck(endpoint)
+                if (checked.scope != AddressScope.MANUAL_LAN) {
+                    try { probe(checked, (timeout * 1000).coerceAtMost(3500)); d = d.copy(tcp = "응답") }
+                    catch (e: Exception) { throw StageError("TCP 연결", e) }
+                }
+                val live = recheck(checked)
+                t = connectable()
+                t.setTimeout(timeout.toLong(), java.util.concurrent.TimeUnit.SECONDS)
+                try {
+                    if (!t.connect(live.host, live.port)) throw IOException("ADB authentication/connection did not complete.")
+                } catch (e: Exception) {
+                    val isTls = generateSequence<Throwable>(e) { it.cause }.take(8).any { it is SSLException }
+                    throw StageError(if (isTls) "연결 TLS" else "연결·TLS·ADB 인증 (세부 단계 미노출)", e)
+                }
+                d = d.copy(tcp = "응답", tls = "라이브러리가 연결 TLS 상태를 공개하지 않음",
+                    auth = "ADB 세션 연결 완료")
+                val result = try {
+                    t.run("id; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.version.security_patch; am get-current-user")
+                } catch (e: Exception) { throw StageError("ADB 셸 초기화", e) }
                 val data = result.stdout.trimEnd().lines()
                 if (result.exit != 0 || data.size != 6 || !data[0].startsWith("uid=2000(shell)"))
-                    throw IOException("Authenticated shell as non-root Android shell user could not be verified.")
-                val user = data[5].trim().toIntOrNull()?.takeIf { it >= 0 } ?: throw IOException("Android user ID unavailable.")
-                Device(endpoint, data[1], data[2], data[3], data[4], user, data[0].take(300))
-            } catch (e: Exception) { runCatching { t.disconnect() }; throw e }
-        }) { device = it; needsTrust = true; status = "연결됨 / Connected: ${it.endpoint}" }
+                    throw StageError("ADB 셸 초기화", IOException("Non-root shell UID could not be verified (exit=${result.exit})."))
+                val user = data[5].trim().toIntOrNull()?.takeIf { it >= 0 }
+                    ?: throw StageError("ADB 사용자 확인", IOException("Android user ID unavailable."))
+                val device = Device(live, data[1], data[2], data[3], data[4], user, data[0].take(300))
+                device to d.copy(protocol = "shell,v2 종료 프레임·shell UID 확인", stage = "연결 성공")
+            } catch (e: Exception) {
+                runCatching { t?.disconnect() }
+                null to d.copy(stage = (e as? StageError)?.stage ?: "주소·키 준비",
+                    tcp = if (e is StageError && e.stage == "TCP 연결") "실패" else d.tcp,
+                    tls = if (e is StageError && e.stage == "연결 TLS") "실패" else d.tls,
+                    raw = safeError(e))
+            }
+        }) { (connected, details) ->
+            diagnosis = details
+            device = connected
+            if (connected != null) {
+                connectionFailures = 0
+                needsTrust = true
+                status = "연결됨 / Connected: ${connected.endpoint}"
+            } else {
+                connectionFailures++
+                status = "${details.stage} 실패. 진단을 확인하세요."
+                if (connectionFailures >= 2) UpdateAutomation.checkAtLaunch(getApplication())
+            }
+        }
     }
     fun trust() { if (device != null) needsTrust = false }
     fun disconnect() {
@@ -130,7 +269,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     fun logs() {
         val t = transport ?: return
         if (needsTrust) return
-        task("Reading Logcat…", { t.run("logcat -d -t 200", 15) }) {
+        task("Reading Logcat…", { t.run("logcat -d -t ${compatibility.settings().logLines}", 15) }) {
             log = (it.stdout + if (it.stderr.isNotBlank()) "\n[stderr]\n" + it.stderr else "").takeLast(50000)
             status = "Logcat exit=${it.exit}" + if (it.truncated) " · truncated" else ""
         }
@@ -178,10 +317,19 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { runCatching { stream.close() } }
     }
     @Suppress("DEPRECATION")
-    fun discover(forPair: Boolean) {
-        if (scanning) return
+    fun discover(forPair: Boolean, afterPair: Endpoint? = null) {
+        if (UpdateCoordinator.blocksAdb(getApplication())) return
+        if (scanning) {
+            if (afterPair != null) {
+                viewModelScope.launch { while (scanning) delay(200); discover(false, afterPair) }
+            }
+            return
+        }
+        val epoch = ++discoveryEpoch
         scanning = true; findings = emptyList()
+        autoEndpoint = null
         val nsd = getApplication<Application>().getSystemService(NsdManager::class.java)
+        if (nsd == null) { scanning = false; return }
         val type = if (forPair) "_adb-tls-pairing._tcp." else "_adb-tls-connect._tcp."
         val awaiting = java.util.concurrent.ConcurrentLinkedQueue<NsdServiceInfo>()
         val active = java.util.concurrent.atomic.AtomicBoolean(true)
@@ -194,9 +342,17 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
             runCatching { nsd.resolveService(item, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(x: NsdServiceInfo, errorCode: Int) { resolving.set(false); next() }
                 override fun onServiceResolved(x: NsdServiceInfo) {
-                    val ep = runCatching { Endpoint.parse(x.host.hostAddress.orEmpty(), x.port.toString()) }.getOrNull()
+                    val sources = if (Build.VERSION.SDK_INT >= 34) x.hostAddresses else listOfNotNull(x.host)
+                    val current = networks.snapshot()
+                    val resolved = sources.mapNotNull { ip ->
+                        val bare = ip.hostAddress.orEmpty().substringBefore('%')
+                        val scoped = if (ip.isLinkLocalAddress && ip is java.net.Inet6Address)
+                            ip.scopedInterface?.name?.let { "$bare%$it" } ?: bare else bare
+                        runCatching { Endpoint.parse(scoped, x.port.toString(), current, false) }.getOrNull()
+                    }.filter { forPair || it.port != pairingEndpoint?.port }
                     viewModelScope.launch {
-                        if (active.get() && ep != null) findings = (findings + Discovery(x.serviceName.take(100), type, ep)).distinctBy { it.endpoint }.take(16)
+                        if (active.get() && epoch == discoveryEpoch) findings = (findings +
+                            resolved.map { Discovery(x.serviceName.take(100), type, it) }).distinctBy { it.endpoint }.take(16)
                     }
                     resolving.set(false); next()
                 }
@@ -215,9 +371,29 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch {
-            try { nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener); delay(5000) }
+            try {
+                val limit = withContext(Dispatchers.IO) { compatibility.settings().discoveryMillis }
+                nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                delay(limit.toLong())
+            }
             catch (e: SecurityException) { status = "mDNS permission unavailable; enter ports manually." }
-            finally { active.set(false); if (started.get()) runCatching { nsd.stopServiceDiscovery(listener) }; scanning = false }
+            finally {
+                active.set(false)
+                if (started.get()) runCatching { nsd.stopServiceDiscovery(listener) }
+                scanning = false
+            }
+            if (epoch == discoveryEpoch && afterPair != null && device == null && !busy) {
+                // The library does not expose the paired GUID. Restrict automatic use to the exact same owned
+                // address and an unambiguous official connect service with a distinct port.
+                val matches = findings.map { it.endpoint }.filter {
+                    it.host == afterPair.host && it.scope != AddressScope.MANUAL_LAN &&
+                        ConnectionPlan(afterPair, it).eligible(it)
+                }.distinctBy { it.port }
+                if (matches.size == 1) {
+                    autoEndpoint = matches.single()
+                    connect(matches.single())
+                } else status = "페어링 완료. 자동 연결 포트를 확정할 수 없어 설정의 연결 포트를 직접 입력하세요."
+            }
         }
     }
     override fun onCleared() {

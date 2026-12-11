@@ -30,6 +30,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(state)
         window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
+        if (state == null) {
+            UpdateCoordinator.startup(applicationContext)
+            UpdateAutomation.checkAtLaunch(applicationContext)
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 primary = Color(0xff83e0bc), onPrimary = Color(0xff04382a),
@@ -42,7 +46,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Screen(val label: String) {
-    Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Settings("설정")
+    Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Updates("업데이트"), Settings("설정")
 }
 @Composable private fun Relay(model: RelayModel) {
     var selected by rememberSaveable { mutableStateOf(Screen.Session) }
@@ -79,6 +83,7 @@ private enum class Screen(val label: String) {
                         Screen.Apps -> PackagesScreen(model)
                         Screen.Terminal -> TerminalScreen(model)
                         Screen.Logs -> LogsScreen(model)
+                        Screen.Updates -> UpdateCenter(expert = model.expert) { model.busy || model.scanning || model.terminalOpen || model.device != null }
                         Screen.Settings -> SettingsScreen(model)
                     }
                 }
@@ -88,15 +93,23 @@ private enum class Screen(val label: String) {
 }
 
 @Composable private fun ConnectionScreen(model: RelayModel) {
-    var host by rememberSaveable { mutableStateOf("127.0.0.1") }
+    var pairHost by rememberSaveable { mutableStateOf("") }
+    var connectHost by rememberSaveable { mutableStateOf("") }
+    var autoPairConnect by rememberSaveable { mutableStateOf(true) }
+    var showDiagnosis by rememberSaveable { mutableStateOf(false) }
     var pairPort by rememberSaveable { mutableStateOf("") }
     var connectPort by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     val ctx = LocalContext.current
     val reference = model.device
-    fun endpoint(port: String, act: (Endpoint) -> Unit) {
-        try { act(Endpoint.parse(host, port)) }
-        catch (e: IllegalArgumentException) { model.showStatus(e.message.orEmpty()) }
+    LaunchedEffect(Unit) { model.readAddresses() }
+    LaunchedEffect(model.autoEndpoint) { model.autoEndpoint?.let { connectHost = it.host; connectPort = it.port.toString() } }
+    fun endpoint(host: String, port: String, act: (Endpoint) -> Unit) {
+        try { act(model.resolve(host, port)) }
+        catch (e: IllegalArgumentException) {
+            model.reportInputError(host, pairPort, connectPort, e)
+            showDiagnosis = true
+        }
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
@@ -113,40 +126,86 @@ private enum class Screen(val label: String) {
             OutlinedButton(model::disconnect, enabled = !model.busy) { Text("연결 해제 / Disconnect") }
         } else {
             Text("무선 디버깅 / Wireless debugging", style = MaterialTheme.typography.titleLarge)
-            Text("같은 기기에서는 분할 화면으로 설정의 페어링 창을 열어 두세요. 127.0.0.1에서 연결되지 않으면 설정에 표시된 기기 IP를 입력하세요.")
+            Text("같은 기기에서는 분할 화면으로 설정의 페어링 창을 열어 두세요. 설정에 표시된 기기의 IP와 각 화면의 포트를 그대로 사용하세요.")
+            if (model.addresses.isNotEmpty()) Text("이 기기에서 확인한 주소: " +
+                model.addresses.filter { it.wifi }.ifEmpty { model.addresses }.take(4)
+                    .joinToString { "${it.host} (${it.iface})" }, style = MaterialTheme.typography.bodySmall)
+            TextButton({
+                model.addresses.firstOrNull { it.wifi && ':' !in it.host }?.let { pairHost = it.host; connectHost = it.host }
+                model.readAddresses()
+            }, enabled = !model.busy) { Text("현재 Wi-Fi IPv4 사용 / 주소 새로고침") }
             OutlinedButton({ runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
                 .onFailure { model.showStatus("기기 설정에서 개발자 옵션을 열어주세요.") } }) { Text("개발자 옵션 열기") }
-            Field("기기 IP / Device IP", host, { host = it.take(15) }, enabled = !model.busy)
             HorizontalDivider()
             Text("01  페어링 / Pair", style = MaterialTheme.typography.titleMedium)
             Text("‘페어링 코드로 기기 페어링’ 팝업의 포트와 코드를 입력하세요.", style = MaterialTheme.typography.bodySmall)
+            Field("페어링 IP (IPv4 / IPv6)", pairHost, { pairHost = it.take(80) }, enabled = !model.busy)
             Field("페어링 포트", pairPort, { pairPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
             OutlinedTextField(code, { code = it.filter { c -> c in '0'..'9' }.take(6) },
                 label = { Text("6자리 페어링 코드") }, singleLine = true, enabled = !model.busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({ endpoint(pairPort) { model.pair(it, code); code = "" } }, enabled = !model.busy && code.length == 6) { Text("페어링") }
+                Button({ endpoint(pairHost, pairPort) { model.pair(it, code, autoPairConnect); code = "" } }, enabled = !model.busy && code.length == 6) { Text("페어링") }
                 OutlinedButton({ model.discover(true) }, enabled = !model.scanning && !model.busy) { Text("페어링 포트 찾기") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Checkbox(autoPairConnect, { autoPairConnect = it }, enabled = !model.busy)
+                Text("페어링 후 같은 기기의 별도 연결 포트가 확인되면 자동 연결", Modifier.padding(top = 11.dp), style = MaterialTheme.typography.bodySmall)
             }
             HorizontalDivider()
             Text("02  연결 / Connect", style = MaterialTheme.typography.titleMedium)
             Text("무선 디버깅 메인 화면의 ‘IP 주소 및 포트’를 사용하세요. 페어링 포트와 다릅니다.", style = MaterialTheme.typography.bodySmall)
+            Field("연결 IP (IPv4 / IPv6)", connectHost, { connectHost = it.take(80) }, enabled = !model.busy)
             Field("연결 포트", connectPort, { connectPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({ endpoint(connectPort, model::connect) }, enabled = !model.busy && connectPort.isNotBlank()) { Text("연결") }
+                Button({
+                    if (pairPort.isNotBlank() && pairPort == connectPort) {
+                        model.reportInputError(connectHost, pairPort, connectPort, IllegalArgumentException("페어링과 연결 포트는 달라야 합니다."))
+                        showDiagnosis = true
+                    } else endpoint(connectHost, connectPort, model::connect)
+                }, enabled = !model.busy && connectPort.isNotBlank()) { Text("연결") }
                 OutlinedButton({ model.discover(false) }, enabled = !model.scanning && !model.busy) { Text("연결 포트 찾기") }
             }
             if (model.scanning) Text("로컬 mDNS 검색 중…")
             model.findings.forEach { item ->
                 OutlinedButton({
-                    host = item.endpoint.host
-                    if (item.type.contains("pairing")) pairPort = item.endpoint.port.toString()
-                    else connectPort = item.endpoint.port.toString()
+                    if (item.type.contains("pairing")) {
+                        pairHost = item.endpoint.host
+                        pairPort = item.endpoint.port.toString()
+                    } else {
+                        connectHost = item.endpoint.host
+                        connectPort = item.endpoint.port.toString()
+                    }
                 }, enabled = !model.busy) { Text("${item.endpoint} · ${item.name}") }
             }
+            OutlinedButton({ model.checkCandidates(connectHost, pairPort, connectPort); showDiagnosis = true }, enabled = !model.busy && connectPort.isNotBlank()) {
+                Text("같은 기기 IPv4·IPv6 TCP 검사")
+            }
         }
+        TextButton({ showDiagnosis = !showDiagnosis }) { Text(if (showDiagnosis) "연결 진단 닫기" else "연결 진단 열기") }
+        if (showDiagnosis) ConnectionDiagnostics(model)
     }
+}
+
+@Composable private fun ConnectionDiagnostics(model: RelayModel) {
+    val d = model.diagnosis
+    HorizontalDivider()
+    Text("연결 진단 · 페어링 코드는 기록하지 않음", style = MaterialTheme.typography.titleMedium)
+    val report = buildString {
+        appendLine("입력 주소: ${d.input.ifBlank { "—" }} | 인터페이스: ${d.iface}")
+        appendLine("페어링 포트: ${d.pairingPort ?: "—"} | 연결 포트: ${d.connectPort ?: "—"}")
+        appendLine("TCP: ${d.tcp} | TLS: ${d.tls}")
+        appendLine("페어링: ${d.pairing} | ADB 인증: ${d.auth}")
+        appendLine("프로토콜: ${d.protocol}")
+        appendLine("단계: ${d.stage}")
+        if (d.raw.isNotBlank()) appendLine("원본 오류 (민감값 제외): ${d.raw}")
+        appendLine("기기에 할당된 주소:")
+        (d.addresses.ifEmpty { model.addresses }).forEach { appendLine("  ${it.iface} ${if (it.wifi) "Wi-Fi " else ""}${it.host}") }
+        if (model.probes.isNotEmpty()) appendLine("후보 결과 (TCP 검사만):")
+        model.probes.forEach { appendLine("  ${it.endpoint}: ${it.detail}") }
+    }
+    SelectionContainer { Text(report, style = MaterialTheme.typography.bodySmall) }
 }
 
 @Composable private fun PackagesScreen(model: RelayModel) {
@@ -224,9 +283,23 @@ private enum class Screen(val label: String) {
 }
 @Composable private fun SettingsScreen(model: RelayModel) {
     var confirm by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val identity by produceState<BuildIdentity?>(null, context) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { currentBuildIdentity(context) }.getOrNull()
+        }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("실행 정책 / Run policy", style = MaterialTheme.typography.titleLarge)
+        SelectionContainer {
+            Text("앱 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n빌드 ${BuildConfig.RELAY_BUILD_ID}\n" +
+                "Git ${BuildConfig.RELAY_GIT_SHA}\nADB ${BuildConfig.RELAY_ADB_ENGINE} · Update ${BuildConfig.RELAY_HOTFIX_ENGINE}\n" +
+                "설정 ${BuildConfig.RELAY_CONFIG_SCHEMA} · DB ${BuildConfig.RELAY_DB_SCHEMA} · 마이그레이션 ${BuildConfig.RELAY_MIGRATION}\n" +
+                "배포 채널 ${BuildConfig.RELAY_RELEASE_CHANNEL} · 릴리스 순번 ${BuildConfig.RELAY_RELEASE_SEQUENCE}\n" +
+                "APK SHA-256 ${identity?.apkSha256 ?: "미확인"}\n서명 SHA-256 ${identity?.certificateSha256 ?: "미확인"}",
+                style = MaterialTheme.typography.bodySmall)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Switch(model.expert, { if (it) confirm = true else model.changeExpertMode(false) }, enabled = !model.busy)
             Text("전문가 모드 / Expert")

@@ -1,0 +1,45 @@
+{
+  "schema": 2,
+  "id": "example-not-for-publication",
+  "sequence": 1,
+  "channel": "STABLE",
+  "published": "2026-12-11T00:00:00Z",
+  "expires": "2027-01-11T00:00:00Z",
+  "changes": "Use a longer window for official local Wireless ADB connection discovery. Authentication and address authorization are unchanged.",
+  "fixes": [
+    "discovery-window-profile"
+  ],
+  "compatibility": {
+    "minAppCode": 2,
+    "maxAppCode": 2,
+    "minApi": 30,
+    "maxApi": 36,
+    "manufacturers": [],
+    "models": [],
+    "oneUi": null
+  },
+  "requiresReconnect": true,
+  "settings": {
+    "connectTimeoutSeconds": 10,
+    "discoveryMillis": 6500,
+    "preferIpv6": false,
+    "logLines": 200
+  },
+  "apk": null,
+  "generation": 1,
+  "revision": 1,
+  "supersedes": [],
+  "targetBuild": {
+    "buildId": "relay-2-1111111111111111111111111111111111111111",
+    "gitSha": "1111111111111111111111111111111111111111",
+    "apkSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "certificateSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "adbEngine": "libadb-3.1.1",
+    "hotfixEngine": 2,
+    "configSchema": 2,
+    "databaseSchema": 0,
+    "migration": 1,
+    "defaultsSha256": "c93a3eaa7fed1f6f9d92de9c0cbe2f9a24482cd53d793a9cfdec590664d457fd",
+    "applicationId": "kr.dot.relay"
+  }
+}

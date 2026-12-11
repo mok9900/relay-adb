@@ -1,6 +1,6 @@
 # Relay ADB
 
-Android 11 이상 기기용 네이티브 무선 ADB 관리 도구. 현재 버전: **0.1.0 Preview**. 기본 연결은 수동 로컬 IPv4와 Android가 발급한 6자리 코드입니다. 다른 기기는 소유자 또는 관리자가 사용을 허용한 기기만 대상입니다. 인터넷에 ADB 포트를 공개하지 마세요.
+Android 11 이상 기기용 네이티브 무선 ADB 관리 도구. 현재 버전: **0.2.0 Preview**. 기본 연결은 기기에 할당된 IPv4·IPv6 주소 또는 루프백과 Android가 발급한 6자리 코드를 사용합니다. 다른 기기는 소유자 또는 관리자가 사용을 허용한 기기만 대상입니다. 인터넷에 ADB 포트를 공개하지 마세요.
 
 ## 시작하기
 
@@ -39,3 +39,9 @@ IP 제한은 앱이 인터넷의 ADB 서버에 직접 연결하지 않도록 하
 ## License and dependencies
 
 Relay ADB source: Apache License 2.0, see [LICENSE](LICENSE). Third-party projects retain their own licenses: [LibADB Android 3.1.1](https://github.com/MuntashirAkon/libadb-android/tree/3.1.1) (upstream dual-license terms), [SPAKE2 for Android 2.2.1](https://github.com/MuntashirAkon/spake2-java/tree/2.2.1) (see upstream license/source and native component obligations), [Bouncy Castle](https://www.bouncycastle.org/licence.html), [AndroidX](https://github.com/androidx/androidx). License texts and upstream source links are in the APK assets. Production release still requires an independent dependency and distribution review.
+
+## 0.2.0 변경 사항
+
+- [연결 정책과 진단](distribution/CONNECTIVITY.md): 실제 인터페이스 주소, IPv6, 독립 포트 및 페어링 후 같은 기기 mDNS 후보.
+- [릴리스 서명과 0.1.0 마이그레이션](distribution/SIGNING.md): 구버전 임시 디버그 서명과 호환되지 않습니다. 0.2.0이 지속 서명 기준입니다.
+- Update Center는 서명된 데이터 전용 핫픽스, 이전 설정 복원, APK 검증과 Android 설치 승인을 제공합니다. 기기 권한, 인증, APK 코드 자체는 핫픽스로 바뀌지 않습니다.

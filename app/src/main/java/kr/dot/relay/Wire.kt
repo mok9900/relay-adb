@@ -4,24 +4,6 @@ import java.io.DataInputStream
 import java.io.InputStream
 import java.io.IOException
 
-data class Endpoint(val host: String, val port: Int) {
-    override fun toString() = "$host:$port"
-    companion object {
-        fun parse(host: String, rawPort: String): Endpoint {
-            val pieces = host.trim().split('.')
-            require(pieces.size == 4 && pieces.all {
-                it.matches(Regex("0|[1-9][0-9]{0,2}")) && (it.toIntOrNull() ?: 256) < 256
-            }) { "IPv4 주소를 확인하세요 / Check the IPv4 address." }
-            val (a,b) = pieces.map { it.toInt() }
-            require(a == 127 || a == 10 || a == 172 && b in 16..31 || a == 192 && b == 168 ||
-                a == 169 && b == 254) { "로컬 네트워크 주소만 지원합니다 / Local network only." }
-            val port = rawPort.trim().toIntOrNull()
-            require(port != null && port in 1..65535) { "포트는 1~65535 / Port must be 1–65535." }
-            return Endpoint(pieces.joinToString("."), port)
-        }
-    }
-}
-
 data class ShellResult(val stdout: String, val stderr: String, val exit: Int, val truncated: Boolean)
 
 object ShellV2 {
