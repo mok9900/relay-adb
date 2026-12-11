@@ -1,0 +1,45 @@
+{
+  "schema": 2,
+  "id": "stable-discovery-window-1",
+  "sequence": 1,
+  "channel": "STABLE",
+  "generation": 1,
+  "revision": 1,
+  "supersedes": [],
+  "published": "2026-12-11T05:07:47Z",
+  "expires": "2027-06-09T05:07:47Z",
+  "changes": "첫 데이터 전용 설정 업데이트. 같은 기기 mDNS 탐색 창 7.5초, ADB CNXN 10초, Logcat 240줄. IP 소유권 판정 자체는 APK에서 수정되며 핫픽스로 변경하지 않습니다.",
+  "fixes": [
+    "discovery-window-profile"
+  ],
+  "compatibility": {
+    "minAppCode": 2,
+    "maxAppCode": 2,
+    "minApi": 30,
+    "maxApi": 100,
+    "manufacturers": [],
+    "models": [],
+    "oneUi": null
+  },
+  "requiresReconnect": true,
+  "settings": {
+    "connectTimeoutSeconds": 10,
+    "discoveryMillis": 7500,
+    "preferIpv6": false,
+    "logLines": 240
+  },
+  "apk": null,
+  "targetBuild": {
+    "applicationId": "kr.dot.relay",
+    "buildId": "relay-2-59c9b93700cf5c995231e54cb6229afbb6fc2fb7",
+    "gitSha": "59c9b93700cf5c995231e54cb6229afbb6fc2fb7",
+    "apkSha256": "1166813158e5f2e847c48b6958b23a16950376d1a4ab0b051e1dd0ddc3024555",
+    "certificateSha256": "ec651966e8a4bc7e646859d71d8449e96cb966330fe2b4f805e6a6adcd35f173",
+    "adbEngine": "libadb-3.1.1",
+    "hotfixEngine": 2,
+    "configSchema": 2,
+    "databaseSchema": 0,
+    "migration": 1,
+    "defaultsSha256": "c93a3eaa7fed1f6f9d92de9c0cbe2f9a24482cd53d793a9cfdec590664d457fd"
+  }
+}
