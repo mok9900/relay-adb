@@ -1,0 +1,248 @@
+package kr.dot.relay
+
+import android.content.Intent
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(
+                primary = Color(0xff83e0bc), onPrimary = Color(0xff04382a),
+                background = Color(0xff10151a), surface = Color(0xff161e26),
+                onSurface = Color(0xffe8eff5), onSurfaceVariant = Color(0xffb4c2d0),
+                outline = Color(0xff748393)
+            )) { Relay(viewModel()) }
+        }
+    }
+}
+
+private enum class Screen(val label: String) {
+    Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Settings("설정")
+}
+@Composable private fun Relay(model: RelayModel) {
+    var selected by rememberSaveable { mutableStateOf(Screen.Session) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = maxWidth >= 680.dp
+        Scaffold(
+            topBar = {
+                Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    Text("Relay ADB", style = MaterialTheme.typography.headlineSmall)
+                    Text(
+                        (if (model.expert) "EXPERT" else "STANDARD") + "   /   " +
+                            (model.device?.let { "${it.model} · ${it.endpoint}" } ?: "DISCONNECTED"),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
+                    )
+                    if (model.status.isNotBlank()) Text(model.status, style = MaterialTheme.typography.bodySmall)
+                    if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 5.dp))
+                }
+            },
+            bottomBar = { if (!wide) NavigationBar {
+                Screen.entries.forEach { page ->
+                    NavigationBarItem(selected == page, { selected = page }, { Text(page.label) })
+                }
+            } }
+        ) { insets ->
+            Row(Modifier.padding(insets).imePadding().fillMaxSize()) {
+                if (wide) NavigationRail {
+                    Screen.entries.forEach { page ->
+                        NavigationRailItem(selected == page, { selected = page }, { Text(page.label) })
+                    }
+                }
+                Surface(Modifier.weight(1f).fillMaxHeight()) {
+                    when (selected) {
+                        Screen.Session -> ConnectionScreen(model)
+                        Screen.Apps -> PackagesScreen(model)
+                        Screen.Terminal -> TerminalScreen(model)
+                        Screen.Logs -> LogsScreen(model)
+                        Screen.Settings -> SettingsScreen(model)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun ConnectionScreen(model: RelayModel) {
+    var host by rememberSaveable { mutableStateOf("127.0.0.1") }
+    var pairPort by rememberSaveable { mutableStateOf("") }
+    var connectPort by rememberSaveable { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    val reference = model.device
+    fun endpoint(port: String, act: (Endpoint) -> Unit) {
+        try { act(Endpoint.parse(host, port)) }
+        catch (e: IllegalArgumentException) { model.showStatus(e.message.orEmpty()) }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (reference != null) {
+            Text("세션 / Session", style = MaterialTheme.typography.titleLarge)
+            Text("${reference.model} · Android ${reference.release} (API ${reference.sdk})")
+            Text("보안 패치 ${reference.patch} · User ${reference.user}")
+            Text(reference.identity, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            if (model.needsTrust) {
+                Text("이 기기가 작업 대상인지 확인하세요. / Verify this is the intended device.")
+                Button(model::trust) { Text("대상 확인 / Confirm device") }
+            }
+            OutlinedButton(model::disconnect, enabled = !model.busy) { Text("연결 해제 / Disconnect") }
+        } else {
+            Text("무선 디버깅 / Wireless debugging", style = MaterialTheme.typography.titleLarge)
+            Text("같은 기기에서는 분할 화면으로 설정의 페어링 창을 열어 두세요. 127.0.0.1에서 연결되지 않으면 설정에 표시된 기기 IP를 입력하세요.")
+            OutlinedButton({ runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+                .onFailure { model.showStatus("기기 설정에서 개발자 옵션을 열어주세요.") } }) { Text("개발자 옵션 열기") }
+            Field("기기 IP / Device IP", host, { host = it.take(15) }, enabled = !model.busy)
+            HorizontalDivider()
+            Text("01  페어링 / Pair", style = MaterialTheme.typography.titleMedium)
+            Text("‘페어링 코드로 기기 페어링’ 팝업의 포트와 코드를 입력하세요.", style = MaterialTheme.typography.bodySmall)
+            Field("페어링 포트", pairPort, { pairPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
+            OutlinedTextField(code, { code = it.filter { c -> c in '0'..'9' }.take(6) },
+                label = { Text("6자리 페어링 코드") }, singleLine = true, enabled = !model.busy,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button({ endpoint(pairPort) { model.pair(it, code); code = "" } }, enabled = !model.busy && code.length == 6) { Text("페어링") }
+                OutlinedButton({ model.discover(true) }, enabled = !model.scanning && !model.busy) { Text("페어링 포트 찾기") }
+            }
+            HorizontalDivider()
+            Text("02  연결 / Connect", style = MaterialTheme.typography.titleMedium)
+            Text("무선 디버깅 메인 화면의 ‘IP 주소 및 포트’를 사용하세요. 페어링 포트와 다릅니다.", style = MaterialTheme.typography.bodySmall)
+            Field("연결 포트", connectPort, { connectPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button({ endpoint(connectPort, model::connect) }, enabled = !model.busy && connectPort.isNotBlank()) { Text("연결") }
+                OutlinedButton({ model.discover(false) }, enabled = !model.scanning && !model.busy) { Text("연결 포트 찾기") }
+            }
+            if (model.scanning) Text("로컬 mDNS 검색 중…")
+            model.findings.forEach { item ->
+                OutlinedButton({
+                    host = item.endpoint.host
+                    if (item.type.contains("pairing")) pairPort = item.endpoint.port.toString()
+                    else connectPort = item.endpoint.port.toString()
+                }, enabled = !model.busy) { Text("${item.endpoint} · ${item.name}") }
+            }
+        }
+    }
+}
+
+@Composable private fun PackagesScreen(model: RelayModel) {
+    val d = model.device?.takeUnless { model.needsTrust }
+    var query by rememberSaveable { mutableStateOf("") }
+    var pending by remember(d) { mutableStateOf<PackageEntry?>(null) }
+    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("패키지 / Packages", style = MaterialTheme.typography.titleLarge)
+        Text("현재 Android 사용자 기준. 일반 모드는 읽기 전용입니다.", style = MaterialTheme.typography.bodySmall)
+        Button(model::refreshPackages, enabled = d != null && !model.busy) { Text("목록 읽기") }
+        Field("패키지 검색", query, { query = it.take(128) })
+        LazyColumn(Modifier.weight(1f)) {
+            items(model.packages.filter { it.name.contains(query, ignoreCase = true) }, key = { it.name }) { p ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                    Text(p.name, fontFamily = FontFamily.Monospace)
+                    Text((if (p.system) "시스템" else "사용자 앱") + "  /  " + (if (p.disabled) "비활성" else "활성"),
+                        style = MaterialTheme.typography.labelSmall)
+                    if (model.expert) TextButton({ pending = p }, enabled = d != null && !model.busy) {
+                        Text(if (p.disabled) "활성화" else "비활성화")
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+    val p = pending
+    if (p != null && d != null) AlertDialog(
+        onDismissRequest = { pending = null },
+        title = { Text("패키지 상태를 변경할까요?") },
+        text = { Text("${d.endpoint} · Android User ${d.user}\n" + PackageOps.setEnabled(d.user, p.name, p.disabled) +
+            "\n\n핵심 앱을 변경하면 화면, 입력 또는 ADB 연결이 끊길 수 있습니다. 복구를 보장하지 않습니다.") },
+        confirmButton = { Button({ pending = null; model.toggle(d, p) }, enabled = model.expert && !model.busy) { Text("대상 확인 후 실행") } },
+        dismissButton = { TextButton({ pending = null }) { Text("취소") } }
+    )
+}
+@Composable private fun TerminalScreen(model: RelayModel) {
+    var entry by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    LaunchedEffect(model.terminal) { scroll.scrollTo(scroll.maxValue) }
+    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Text("대화형 셸 / Interactive shell", style = MaterialTheme.typography.titleLarge)
+        Text("전문가 모드 전용 · 텍스트 출력. 전체화면 TUI를 지원하지 않습니다.")
+        if (!model.terminalOpen) Button({ confirm = true }, enabled = model.expert && !model.needsTrust && model.device != null && !model.busy) {
+            Text("셸 열기")
+        }
+        else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(model::stopTerminal) { Text("셸 닫기") }
+                OutlinedButton({ model.writeTerminal("", interrupt = true) }) { Text("Ctrl+C") }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)) {
+                SelectionContainer { Text(model.terminal, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+            }
+            Field("명령 입력", entry, { entry = it.take(2048) })
+            Button({ model.writeTerminal(entry); entry = "" }, enabled = entry.isNotBlank()) { Text("보내기") }
+        }
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false }, title = { Text("셸을 열까요?") },
+        text = { Text("${model.device?.endpoint} · 대상 기기에서 입력한 명령이 실행됩니다. 신뢰하지 않는 명령을 붙여넣지 마세요.") },
+        confirmButton = { Button({ confirm = false; model.startTerminal() }) { Text("열기") } },
+        dismissButton = { TextButton({ confirm = false }) { Text("취소") } }
+    )
+}
+@Composable private fun LogsScreen(model: RelayModel) {
+    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Logcat 스냅샷", style = MaterialTheme.typography.titleLarge)
+        Text("최근 최대 200개. 로그는 저장하거나 전송하지 않습니다.")
+        Button(model::logs, enabled = model.device != null && !model.needsTrust && !model.busy) { Text("읽기") }
+        Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+            SelectionContainer { Text(model.log, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+@Composable private fun SettingsScreen(model: RelayModel) {
+    var confirm by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("실행 정책 / Run policy", style = MaterialTheme.typography.titleLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Switch(model.expert, { if (it) confirm = true else model.changeExpertMode(false) }, enabled = !model.busy)
+            Text("전문가 모드 / Expert")
+        }
+        Text("일반 모드는 읽기 전용입니다. 전문가 모드는 Android Shell에 허용된 작업을 요청하며 루트·기기 관리자 권한을 부여하지 않습니다.")
+        Text("사용을 마치면 앱에서 연결을 끊고, Android 설정에서 무선 디버깅을 끄거나 페어링된 기기를 삭제하세요.")
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false }, title = { Text("전문가 모드를 활성화할까요?") },
+        text = { Text("시스템 앱에 대한 앱 자체 보호 목록을 적용하지 않습니다. 변경 시 앱, 화면, 기기 기능을 잃을 수 있습니다.") },
+        confirmButton = { Button({ confirm = false; model.changeExpertMode(true) }) { Text("활성화") } },
+        dismissButton = { TextButton({ confirm = false }) { Text("취소") } }
+    )
+}
+@Composable private fun Field(label: String, value: String, change: (String) -> Unit, number: Boolean = false, enabled: Boolean = true) {
+    OutlinedTextField(value, change, Modifier.fillMaxWidth(), enabled = enabled,
+        label = { Text(label) }, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text))
+}

@@ -1,0 +1,8 @@
+# Release gates and pending issues
+
+1. **P0 — same-device pairing and reconnect matrix.** Verify API 30 and a current AOSP image, plus a Samsung One UI test device. Compare 127.0.0.1 with Wi‑Fi IPv4, distinguish pairing and connect port changes, verify revoked identities and media after disconnect. Only record sanitized endpoints.
+2. **P0 — connection lifecycle and failure handling.** Prove TCP, pairing/TLS, framed shell calls and terminal read timeouts are separately bounded; test cancellation on Wi‑Fi transitions. Add log privacy review and independent review of server trust assumptions in LibADB before production.
+3. **P1 — terminal and package UX.** Add VT parsing, resize, reliable interrupt, command input history with opt-in, package details and non-core sample-app tests for batch and recovery workflows.
+4. **P1 — files and APKs.** Add scoped Storage Access Framework file picker, ADB sync, authenticated transfers, checksums, APK signature and split compatibility checks, and stock installer/ADB failure results.
+5. **P2 — remaining tools.** Implement Logcat filtering, process and app permission dashboards, display/settings tools with explicit restore, recording via Android APIs, multi-device and IPv6, explicitly approved local automation. Work profile/fully managed enrollment and Knox integration are separate builds/flows, not silently combined privileges.
+6. **Release gate.** Complete physical-device matrix, security and accessibility review, stable signing without storing secrets in Git, provenance and complete source/notice availability. Treat debug preview as a test-only build.

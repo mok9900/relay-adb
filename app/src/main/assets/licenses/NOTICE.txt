@@ -1,0 +1,14 @@
+Relay ADB
+Application-source license: Apache-2.0.
+The packaged application includes AndroidX and Kotlin components under Apache-2.0.
+LibADB Android 3.1.1 by Muntashir Al-Islam, used under Apache-2.0:
+  https://github.com/MuntashirAkon/libadb-android/tree/3.1.1
+SPAKE2 for Android 2.2.1 by the upstream spake2-java project, LGPL-3.0:
+  https://github.com/MuntashirAkon/spake2-java/tree/7615ddd680b990e14513ebb66eac4cb0dbf82464
+Bouncy Castle Java 1.81:
+  https://www.bouncycastle.org/licence.html
+Source and build files for the application are provided alongside distribution.
+Users may replace the SPAKE2 library at build time and rebuild the application,
+and may reverse engineer to debug modifications to that library. No exclusive
+signature or service prevents installing a personally rebuilt version, although
+Android normally requires uninstalling a differently signed prior copy first.
