@@ -22,7 +22,8 @@ data class Probe(val endpoint: Endpoint, val reachable: Boolean, val detail: Str
 data class ConnectionDiagnosis(
     val input: String = "", val addresses: List<InterfaceAddress> = emptyList(),
     val iface: String = "—", val pairingPort: Int? = null, val connectPort: Int? = null,
-    val tcp: String = "미측정", val tls: String = "미측정", val pairing: String = "미측정",
+    val tcp: String = "미측정", val tls: String = "미측정", val pairing: String = "미시도",
+    val pairingTls: String = "미측정", val keyPrefix: String = "—", val needsPairing: Boolean = false,
     val auth: String = "미측정", val protocol: String = "미측정",
     val stage: String = "대기", val raw: String = ""
 )
@@ -30,7 +31,8 @@ private class StageError(val stage: String, cause: Exception) : IOException(caus
 private fun safeError(error: Throwable, code: String? = null): String =
     generateSequence(error) { it.cause?.takeIf { x -> x !== it } }.take(4).joinToString(" → ") {
         val msg = it.message.orEmpty().replace(Regex("[\\p{Cntrl}]"), " ")
-        val redacted = if (code.isNullOrBlank()) msg else msg.replace(code, "[redacted]")
+        val redacted = if (code == null) msg else msg.replace(code, "[redacted]")
+            .replace(Regex("(?<![0-9])[0-9]{6}(?![0-9])"), "[redacted]")
         it.javaClass.simpleName + if (redacted.isBlank()) "" else ": " + redacted.take(320)
     }
 
@@ -39,6 +41,10 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     var expert by mutableStateOf(prefs.getBoolean("expert", false)); private set
     var device by mutableStateOf<Device?>(null); private set
     var needsTrust by mutableStateOf(false); private set
+    var pairingCode by mutableStateOf(""); private set
+    fun updatePairingCode(value: String) {
+        pairingCode = value.filter { it in '0'..'9' }.take(6)
+    }
     var packages by mutableStateOf<List<PackageEntry>>(emptyList()); private set
     var log by mutableStateOf(""); private set
     var terminal by mutableStateOf(""); private set
@@ -50,6 +56,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     private val compatibility = HotfixStore(app)
     private var connectionFailures = 0
     private var pairingEndpoint: Endpoint? = null
+    private var pairedPublicKey: String? = null
     var addresses by mutableStateOf<List<InterfaceAddress>>(emptyList()); private set
     var probes by mutableStateOf<List<Probe>>(emptyList()); private set
     var diagnosis by mutableStateOf(ConnectionDiagnosis()); private set
@@ -61,7 +68,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     var terminalOpen by mutableStateOf(false); private set
     private var writing = false
 
-    private fun connectable() = transport ?: Transport(getApplication()).also { transport = it }
+    private fun freshIdentitySession() = Transport(getApplication())
     fun changeExpertMode(value: Boolean) {
         if (busy) return
         if (!value) stopTerminal()
@@ -98,8 +105,9 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     }
     fun resolve(host: String, port: String): Endpoint = networks.check(host, port)
     fun reportInputError(host: String, pairingInput: String, connectInput: String, e: Exception) {
-        diagnosis = ConnectionDiagnosis(host, networks.snapshot(), pairingPort = pairingInput.toIntOrNull(),
-            connectPort = connectInput.toIntOrNull(), stage = "입력 검증 / Address policy", raw = safeError(e))
+        diagnosis = diagnosis.copy(input = host, addresses = networks.snapshot(),
+            pairingPort = pairingInput.toIntOrNull() ?: diagnosis.pairingPort,
+            connectPort = connectInput.toIntOrNull() ?: diagnosis.connectPort, stage = "입력값 누락 또는 주소 검증", raw = safeError(e))
         showStatus(e.message.orEmpty())
     }
     private fun recheck(endpoint: Endpoint): Endpoint =
@@ -119,7 +127,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         }
         task("같은 기기 주소의 TCP 연결 확인 중…", {
             val own = networks.snapshot()
-            val hosts = listOf("127.0.0.1", "::1") + own.map { it.host.substringBefore('%') +
+            val hosts = listOf("127.0.0.1", "::1") + own.filter { it.wifi || it.iface == "wlan0" }.map { it.host.substringBefore('%') +
                 if (it.host.substringBefore('%').startsWith("fe80:", true)) "%${it.iface}" else "" }
             val preferV6 = compatibility.settings().preferIpv6
             val checks = hosts.mapNotNull { h ->
@@ -134,45 +142,62 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         }) { (own, checks) ->
             addresses = own; probes = checks
             diagnosis = ConnectionDiagnosis(input, own, pairingPort = pairInput.toIntOrNull(), connectPort = n,
-                tcp = "${checks.count { it.reachable }}/${checks.size} 응답", stage = "동일 기기 TCP 확인")
+                tcp = "${checks.count { it.reachable }}/${checks.size} 응답", stage = "동일 기기 TCP 확인",
+                pairing = diagnosis.pairing, pairingTls = diagnosis.pairingTls, keyPrefix = diagnosis.keyPrefix,
+                needsPairing = diagnosis.needsPairing)
             status = "TCP 응답은 무선 ADB 인증 성공을 뜻하지 않습니다."
         }
     }
 
     fun pair(endpoint: Endpoint, code: String, autoConnect: Boolean) {
-        if (!code.matches(Regex("[0-9]{6}"))) { status = "6자리 코드를 입력하세요 / Enter six digits."; return }
-        if (device != null) { status = "Disconnect the active device first."; return }
-        diagnosis = ConnectionDiagnosis(endpoint.host, networks.snapshot(), endpoint.iface ?: "—", endpoint.port,
-            stage = "페어링 / TLS + SPAKE2")
-        task("Pairing…", {
+        if (device != null || busy) return
+        val request = try { PairingRequest(endpoint, code) } catch (error: IllegalArgumentException) {
+            diagnosis = diagnosis.copy(pairingPort = endpoint.port, stage = "입력값 누락", raw = safeError(error, code))
+            status = "6자리 페어링 코드를 입력하세요."
+            return
+        }
+        diagnosis = diagnosis.copy(input = endpoint.host, addresses = networks.snapshot(), iface = endpoint.iface ?: "—",
+            pairingPort = endpoint.port, pairing = "페어링 진행 중", pairingTls = "협상 대기", raw = "", stage = "페어링 준비")
+        task("페어링 진행 중…", {
+            var t: Transport? = null
             try {
                 val checked = recheck(endpoint)
-                if (!connectable().pair(checked.host, checked.port, code)) throw IOException("Pairing rejected.")
-                ""
-            } catch (e: Exception) { safeError(e, code) }
-        }) { error ->
+                t = freshIdentitySession()
+                if (!t.pairWireless(PairingRequest(checked, request.code))) throw IOException("Pairing rejected.")
+                Triple(t.fingerprint.adbPublicKeySha256, t.pairingTlsProtocol ?: "미확인", "")
+            } catch (e: Exception) {
+                Triple(t?.fingerprint?.adbPublicKeySha256, t?.pairingTlsProtocol ?: "미확인", safeError(e, request.code))
+            }
+        }) { (key, tlsVersion, error) ->
+            val short = key?.take(12) ?: "—"
             if (error.isNotEmpty()) {
-                diagnosis = diagnosis.copy(pairing = "실패", stage = "페어링/TLS/SPAKE2 (세부 단계 미노출)", raw = error)
-                status = "페어링 실패: 최신 코드를 켠 상태에서 포트와 만료 여부를 확인하세요."
+                diagnosis = diagnosis.copy(pairing = "페어링 실패", pairingTls = tlsVersion, keyPrefix = short,
+                    stage = "페어링 실패", raw = error)
+                status = "시스템 페어링 창을 다시 열어 새 코드로 시도하세요. 잘못된 코드와 만료는 기기 응답만으로 구분되지 않을 수 있어요."
             } else {
                 pairingEndpoint = endpoint
-                diagnosis = diagnosis.copy(tcp = "페어링 흐름 내에서 완료", tls = "페어링 TLS 완료",
-                    pairing = "SPAKE2 페어링 완료", stage = "별도 연결 포트 탐색")
-                status = "페어링 완료. 별도 연결 포트를 찾는 중…"
+                pairedPublicKey = key
+                prefs.edit().putInt("last-pair-port", endpoint.port).apply()
+                diagnosis = diagnosis.copy(pairingTls = tlsVersion, pairing = "SPAKE2 페어링 성공",
+                    needsPairing = false, keyPrefix = short, stage = "별도 연결 포트 탐색")
+                status = "페어링 성공. 무선 디버깅 메인 화면의 연결 포트를 확인하세요."
                 discover(false, if (autoConnect && endpoint.scope != AddressScope.MANUAL_LAN) endpoint else null)
             }
         }
     }
 
-    fun connect(endpoint: Endpoint) {
+    fun connect(endpoint: Endpoint, enteredPairPort: Int? = null) {
         if (device != null) { status = "Disconnect the active device first."; return }
-        if (!ConnectionPlan(pairingEndpoint, endpoint).eligible(endpoint)) {
+        if (enteredPairPort == endpoint.port || !ConnectionPlan(pairingEndpoint, endpoint).eligible(endpoint)) {
             status = "페어링 포트는 연결에 사용할 수 없습니다."
             diagnosis = diagnosis.copy(connectPort = endpoint.port, stage = "연결 포트 검증", raw = status)
             return
         }
         val initial = ConnectionDiagnosis(endpoint.host, networks.snapshot(), endpoint.iface ?: "—",
-            pairingEndpoint?.port, endpoint.port, pairing = diagnosis.pairing, stage = "연결 준비")
+            pairingEndpoint?.port ?: diagnosis.pairingPort ?: enteredPairPort
+                ?: prefs.getInt("last-pair-port",0).takeIf { it > 0 },
+            endpoint.port, pairing = diagnosis.pairing, pairingTls = diagnosis.pairingTls,
+            keyPrefix = diagnosis.keyPrefix, stage = "연결 시도 중")
         diagnosis = initial
         task("Connecting to $endpoint…", {
             var d = initial
@@ -185,16 +210,28 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
                     catch (e: Exception) { throw StageError("TCP 연결", e) }
                 }
                 val live = recheck(checked)
-                t = connectable()
+                t = freshIdentitySession()
+                val fullKey = t.fingerprint.adbPublicKeySha256
+                d = d.copy(keyPrefix = fullKey.take(12), tls = "TLS 협상 중")
+                if (pairedPublicKey != null && fullKey != pairedPublicKey)
+                    throw StageError("인증 키 일치 검사", IOException("Pairing and current TLS identity do not match."))
                 t.setTimeout(timeout.toLong(), java.util.concurrent.TimeUnit.SECONDS)
                 try {
                     if (!t.connect(live.host, live.port)) throw IOException("ADB authentication/connection did not complete.")
                 } catch (e: Exception) {
-                    val isTls = generateSequence<Throwable>(e) { it.cause }.take(8).any { it is SSLException }
-                    throw StageError(if (isTls) "연결 TLS" else "연결·TLS·ADB 인증 (세부 단계 미노출)", e)
+                    val state = AdbRecovery.classify(e)
+                    val stage = when (state) {
+                        AuthFailure.PAIRING_REQUIRED -> "페어링 필요"
+                        AuthFailure.TLS_FAILURE -> "연결 TLS"
+                        else -> "연결 또는 CNXN"
+                    }
+                    val negotiated = t.connectionTls
+                    if (negotiated != null) d = d.copy(tls = negotiated + " / 클라이언트 RSA 확인")
+                    throw StageError(stage,e)
                 }
-                d = d.copy(tcp = "응답", tls = "라이브러리가 연결 TLS 상태를 공개하지 않음",
-                    auth = "ADB 세션 연결 완료")
+                val protocol = t.connectionTls ?: throw StageError("연결 TLS", IOException("Negotiated TLS is not available."))
+                d = d.copy(tcp = "응답", tls = "$protocol / 클라이언트 RSA 확인",
+                    auth = "ADB 인증·CNXN 성공", protocol = "ADB 연결 성공")
                 val result = try {
                     t.run("id; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.version.security_patch; am get-current-user")
                 } catch (e: Exception) { throw StageError("ADB 셸 초기화", e) }
@@ -204,12 +241,17 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
                 val user = data[5].trim().toIntOrNull()?.takeIf { it >= 0 }
                     ?: throw StageError("ADB 사용자 확인", IOException("Android user ID unavailable."))
                 val device = Device(live, data[1], data[2], data[3], data[4], user, data[0].take(300))
-                device to d.copy(protocol = "shell,v2 종료 프레임·shell UID 확인", stage = "연결 성공")
+                transport = t
+                device to d.copy(protocol = "Shell 검증 성공 (shell,v2 / id / 모델 / SDK)", stage = "연결 성공")
             } catch (e: Exception) {
                 runCatching { t?.disconnect() }
                 null to d.copy(stage = (e as? StageError)?.stage ?: "주소·키 준비",
                     tcp = if (e is StageError && e.stage == "TCP 연결") "실패" else d.tcp,
-                    tls = if (e is StageError && e.stage == "연결 TLS") "실패" else d.tls,
+                    tls = when ((e as? StageError)?.stage) {
+                        "연결 TLS", "페어링 필요" -> "TLS 인증 실패"
+                        else -> if (d.tls == "TLS 협상 중") "미확인" else d.tls
+                    },
+                    needsPairing = e is StageError && e.stage == "페어링 필요",
                     raw = safeError(e))
             }
         }) { (connected, details) ->
@@ -221,7 +263,8 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
                 status = "연결됨 / Connected: ${connected.endpoint}"
             } else {
                 connectionFailures++
-                status = "${details.stage} 실패. 진단을 확인하세요."
+                status = if (details.needsPairing) "이 ADB 키의 페어링이 필요해요. 시스템 페어링 창에서 새 포트와 코드를 열어 주세요."
+                    else "${details.stage} 실패. 진단을 확인하세요."
                 if (connectionFailures >= 2) UpdateAutomation.checkAtLaunch(getApplication())
             }
         }
@@ -232,7 +275,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         stopTerminal()
         val t = transport
         device = null; needsTrust = false; packages = emptyList(); log = ""; terminal = ""
-        task("Disconnecting…", { t?.disconnect() }) { status = "연결 해제 / Disconnected" }
+        task("Disconnecting…", { t?.disconnect(); transport = null }) { status = "연결 해제 / Disconnected" }
     }
     private fun readPackages(t: Transport, user: Int): List<PackageEntry> {
         fun get(flag: String): Set<String> {
@@ -401,6 +444,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         val s = pty
         val t = transport
         Thread { runCatching { s?.close() }; runCatching { t?.disconnect() } }.start()
+        pairingCode = ""
         super.onCleared()
     }
 }

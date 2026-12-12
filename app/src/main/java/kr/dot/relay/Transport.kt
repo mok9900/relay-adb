@@ -47,7 +47,13 @@ internal class Credentials(context: Context) {
         }.generateKey()
     }
     val identity: Pair<PrivateKey, Certificate> = synchronized(lock) {
-        if (file.baseFile.exists()) load() else create()
+        try { load() } catch (e: java.io.FileNotFoundException) {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            check(!file.baseFile.exists() && !ks.containsAlias(alias)) {
+                "ADB identity is missing or cannot be read; refusing to rotate the existing pairing key."
+            }
+            create()
+        }
     }
     private fun load(): Pair<PrivateKey, Certificate> = DataInputStream(file.openRead()).use { input ->
         fun chunk(max: Int): ByteArray {
@@ -102,6 +108,11 @@ internal class Credentials(context: Context) {
 
 internal class Transport(context: Context) : AbsAdbConnectionManager() {
     private val identity = Credentials(context).identity
+    val fingerprint = AdbIdentityProof.verify(identity.first, identity.second)
+    val connectionTls: String? get() = adbConnection?.tlsProtocol
+    val certificateCreatedAtMillis: Long get() = (identity.second as java.security.cert.X509Certificate).notBefore.time
+    fun pairWireless(request: PairingRequest): Boolean =
+        pair(request.endpoint.host, request.endpoint.port, request.code)
     init {
         setApi(Build.VERSION.SDK_INT)
         setTimeout(8, TimeUnit.SECONDS)

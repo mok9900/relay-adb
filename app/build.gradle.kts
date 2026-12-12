@@ -35,6 +35,7 @@ android {
             "RELAY_MIGRATION" to "migration"
         ).forEach { (field, json) -> buildConfigField("int", field, releaseIdentity[json].toString()) }
     }
+    sourceSets["main"].java.srcDir(rootProject.file("vendor/libadb-android/java"))
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -51,7 +52,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("com.github.MuntashirAkon.spake2-java:spake2-android:2.2.1")
+    implementation("org.conscrypt:conscrypt-android:2.10.0")
+    implementation("androidx.annotation:annotation:1.9.1")
     implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     testImplementation("junit:junit:4.13.2")
 }

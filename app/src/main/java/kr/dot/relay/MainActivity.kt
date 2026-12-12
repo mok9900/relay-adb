@@ -99,7 +99,7 @@ private enum class Screen(val label: String) {
     var showDiagnosis by rememberSaveable { mutableStateOf(false) }
     var pairPort by rememberSaveable { mutableStateOf("") }
     var connectPort by rememberSaveable { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
+    val code = model.pairingCode
     val ctx = LocalContext.current
     val reference = model.device
     LaunchedEffect(Unit) { model.readAddresses() }
@@ -138,15 +138,22 @@ private enum class Screen(val label: String) {
                 .onFailure { model.showStatus("기기 설정에서 개발자 옵션을 열어주세요.") } }) { Text("개발자 옵션 열기") }
             HorizontalDivider()
             Text("01  페어링 / Pair", style = MaterialTheme.typography.titleMedium)
+            if (model.diagnosis.needsPairing) Text("Android 무선 디버깅 → 페어링 코드로 기기 페어링. 새 팝업의 포트와 코드를 아래에 입력하세요.",
+                color = MaterialTheme.colorScheme.primary)
             Text("‘페어링 코드로 기기 페어링’ 팝업의 포트와 코드를 입력하세요.", style = MaterialTheme.typography.bodySmall)
             Field("페어링 IP (IPv4 / IPv6)", pairHost, { pairHost = it.take(80) }, enabled = !model.busy)
             Field("페어링 포트", pairPort, { pairPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
-            OutlinedTextField(code, { code = it.filter { c -> c in '0'..'9' }.take(6) },
+            OutlinedTextField(code, model::updatePairingCode,
                 label = { Text("6자리 페어링 코드") }, singleLine = true, enabled = !model.busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({ endpoint(pairHost, pairPort) { model.pair(it, code, autoPairConnect); code = "" } }, enabled = !model.busy && code.length == 6) { Text("페어링") }
+                Button({
+                    if (pairPort.toIntOrNull() != null && pairPort.toIntOrNull() == connectPort.toIntOrNull()) {
+                        model.reportInputError(pairHost, pairPort, connectPort, IllegalArgumentException("페어링과 연결 포트는 달라야 합니다."))
+                        showDiagnosis = true
+                    } else endpoint(pairHost, pairPort) { model.pair(it, code, autoPairConnect); model.updatePairingCode("") }
+                }, enabled = !model.busy && code.length == 6) { Text("페어링") }
                 OutlinedButton({ model.discover(true) }, enabled = !model.scanning && !model.busy) { Text("페어링 포트 찾기") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -163,7 +170,7 @@ private enum class Screen(val label: String) {
                     if (pairPort.isNotBlank() && pairPort == connectPort) {
                         model.reportInputError(connectHost, pairPort, connectPort, IllegalArgumentException("페어링과 연결 포트는 달라야 합니다."))
                         showDiagnosis = true
-                    } else endpoint(connectHost, connectPort, model::connect)
+                    } else endpoint(connectHost, connectPort) { model.connect(it, pairPort.toIntOrNull()) }
                 }, enabled = !model.busy && connectPort.isNotBlank()) { Text("연결") }
                 OutlinedButton({ model.discover(false) }, enabled = !model.scanning && !model.busy) { Text("연결 포트 찾기") }
             }
@@ -196,7 +203,8 @@ private enum class Screen(val label: String) {
         appendLine("입력 주소: ${d.input.ifBlank { "—" }} | 인터페이스: ${d.iface}")
         appendLine("페어링 포트: ${d.pairingPort ?: "—"} | 연결 포트: ${d.connectPort ?: "—"}")
         appendLine("TCP: ${d.tcp} | TLS: ${d.tls}")
-        appendLine("페어링: ${d.pairing} | ADB 인증: ${d.auth}")
+        appendLine("페어링: ${d.pairing} | 페어링 TLS: ${d.pairingTls}")
+        appendLine("ADB 인증: ${d.auth} | ADB 공개키 지문: ${d.keyPrefix}")
         appendLine("프로토콜: ${d.protocol}")
         appendLine("단계: ${d.stage}")
         if (d.raw.isNotBlank()) appendLine("원본 오류 (민감값 제외): ${d.raw}")

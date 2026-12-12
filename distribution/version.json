@@ -1,10 +1,10 @@
 {
   "applicationId": "kr.dot.relay",
-  "versionName": "0.2.0",
-  "versionCode": 2,
+  "versionName": "0.2.1",
+  "versionCode": 3,
   "releaseChannel": "stable",
-  "releaseSequence": 2,
-  "adbEngine": "libadb-3.1.1",
+  "releaseSequence": 3,
+  "adbEngine": "libadb-3.1.1-relay.1",
   "hotfixEngine": 2,
   "configSchema": 2,
   "databaseSchema": 0,
@@ -12,7 +12,9 @@
   "includedFixIds": [
     "same-device-ip-ownership",
     "separate-pair-connect-ports",
-    "atomic-update-foundation"
+    "atomic-update-foundation",
+    "session-isolated-adb-identity",
+    "tls-auth-recovery"
   ],
   "defaultsSha256": "c93a3eaa7fed1f6f9d92de9c0cbe2f9a24482cd53d793a9cfdec590664d457fd"
 }
