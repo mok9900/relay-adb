@@ -46,6 +46,7 @@ internal class Credentials(context: Context) {
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         }.generateKey()
     }
+    val storedAtMillis: Long get() = file.baseFile.lastModified()
     val identity: Pair<PrivateKey, Certificate> = synchronized(lock) {
         try { load() } catch (e: java.io.FileNotFoundException) {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -107,7 +108,9 @@ internal class Credentials(context: Context) {
 }
 
 internal class Transport(context: Context) : AbsAdbConnectionManager() {
-    private val identity = Credentials(context).identity
+    private val credentials = Credentials(context)
+    private val identity = credentials.identity
+    val savedIdentityAtMillis: Long get() = credentials.storedAtMillis
     val fingerprint = AdbIdentityProof.verify(identity.first, identity.second)
     val connectionTls: String? get() = adbConnection?.tlsProtocol
     val certificateCreatedAtMillis: Long get() = (identity.second as java.security.cert.X509Certificate).notBefore.time

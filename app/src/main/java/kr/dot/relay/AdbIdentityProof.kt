@@ -15,7 +15,8 @@ import java.security.interfaces.RSAPublicKey
 internal data class AdbIdentityFingerprint(
     val adbPublicKeySha256: String,
     val certificateSha256: String,
-    val subjectPublicKeySha256: String
+    val subjectPublicKeySha256: String,
+    val androidSettingsFingerprint: String
 )
 
 /** Local consistency proof only; never contacts a peer or authenticates the device. */
@@ -54,7 +55,7 @@ internal object AdbIdentityProof {
             proof.fill(0)
             nonce.fill(0)
         }
-        return AdbIdentityFingerprint(sha(wire), sha(certificate.encoded), sha(public.encoded))
+        return AdbIdentityFingerprint(sha(wire), sha(certificate.encoded), sha(public.encoded), androidSettingsFingerprint(wire))
     }
 
     /** AOSP RSAPublicKey: 64 words, n0inv, n LE, R² mod n LE, uint32 e. */
@@ -78,6 +79,11 @@ internal object AdbIdentityProof {
         val encoded = value.toByteArray()
         return ByteArray(RSA_BYTES) { i -> encoded.getOrElse(encoded.lastIndex-i) { 0 } }
     }
+
+    /** AOSP uses MD5 over the decoded ADB wire key for the display label only. Never for trust. */
+    fun androidSettingsFingerprint(wire: ByteArray): String =
+        java.security.MessageDigest.getInstance("MD5").digest(wire)
+            .joinToString(":") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 255) }
 
     private fun sha(bytes: ByteArray): String {
         val alphabet = "0123456789abcdef"

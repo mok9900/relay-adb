@@ -56,5 +56,6 @@ dependencies {
     implementation("org.conscrypt:conscrypt-android:2.10.0")
     implementation("androidx.annotation:annotation:1.9.1")
     implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
 }

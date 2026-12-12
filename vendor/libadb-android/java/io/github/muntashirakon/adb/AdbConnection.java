@@ -281,6 +281,7 @@ public class AdbConnection implements Closeable {
                             break;
                         }
                         case AdbProtocol.A_STLS: {
+                            if (mIsTls) throw new IOException("Unexpected second ADB STLS after TLS.");
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.GINGERBREAD) {
                                 sendPacket(AdbProtocol.generateStls());
 
@@ -304,7 +305,7 @@ public class AdbConnection implements Closeable {
                         }
                         case AdbProtocol.A_AUTH:
                             if (!mIsTls) throw new javax.net.ssl.SSLException("Wireless ADB requires TLS before authentication.");
-                            break;
+                            throw new IOException("Unexpected legacy AUTH after Wireless ADB TLS.");
                         case AdbProtocol.A_CNXN: {
                             if (!mIsTls) throw new javax.net.ssl.SSLException("Wireless ADB requires TLS before CNXN.");
                             synchronized (AdbConnection.this) {

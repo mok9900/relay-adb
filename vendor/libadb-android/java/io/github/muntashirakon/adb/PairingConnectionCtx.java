@@ -262,7 +262,7 @@ public final class PairingConnectionCtx implements Closeable {
         }
 
         PeerInfo theirPeerInfo = PeerInfo.readFrom(ByteBuffer.wrap(decryptedMsg));
-        if (theirPeerInfo.type != PeerInfo.ADB_DEVICE_GUID) return false;
+        requireDeviceGuidType(theirPeerInfo.type);
         return true;
     }
 
@@ -270,14 +270,23 @@ public final class PairingConnectionCtx implements Closeable {
     public void close() {
         Arrays.fill(mPswd, (byte) 0);
         if (mSocket != null) try { mSocket.close(); } catch (IOException ignored) {}
-        if (mPairingAuthCtx != null) mPairingAuthCtx.destroy();
+        // Cleanup is not a second protocol result and must not override success or the original failure.
+        if (mPairingAuthCtx != null) try { mPairingAuthCtx.destroy(); }
+        catch (RuntimeException ignored) { Log.w(TAG, "Unable to release pairing context"); }
+    }
+
+    // AOSP pairing_connection.h: client RSA public key = 0, server device GUID = 1.
+    static void requireDeviceGuidType(byte receivedType) throws IOException {
+        if (receivedType != PeerInfo.ADB_DEVICE_GUID) {
+            throw new IOException("Authenticated pairing response has an unexpected peer type: " + (receivedType & 0xff));
+        }
     }
 
     private static class PeerInfo {
         public static final int MAX_PEER_INFO_SIZE = 1 << 13;
 
         public static final byte ADB_RSA_PUB_KEY = 0;
-        public static final byte ADB_DEVICE_GUID = 0;
+        public static final byte ADB_DEVICE_GUID = 1;
 
         @NonNull
         public static PeerInfo readFrom(@NonNull ByteBuffer buffer) {

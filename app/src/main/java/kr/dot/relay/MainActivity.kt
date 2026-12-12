@@ -102,6 +102,7 @@ private enum class Screen(val label: String) {
     val code = model.pairingCode
     val ctx = LocalContext.current
     val reference = model.device
+    var route by rememberSaveable { mutableStateOf(0) }
     LaunchedEffect(Unit) { model.readAddresses() }
     LaunchedEffect(model.autoEndpoint) { model.autoEndpoint?.let { connectHost = it.host; connectPort = it.port.toString() } }
     fun endpoint(host: String, port: String, act: (Endpoint) -> Unit) {
@@ -137,7 +138,14 @@ private enum class Screen(val label: String) {
             OutlinedButton({ runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
                 .onFailure { model.showStatus("기기 설정에서 개발자 옵션을 열어주세요.") } }) { Text("개발자 옵션 열기") }
             HorizontalDivider()
-            Text("01  페어링 / Pair", style = MaterialTheme.typography.titleMedium)
+            Text("연결 경로", style = MaterialTheme.typography.titleMedium)
+            listOf("기존 페어링", "6자리 코드", "QR 페어링").forEachIndexed { i, label ->
+                if (route == i) Text("선택됨 · $label", color = MaterialTheme.colorScheme.primary)
+                else TextButton({ if (route == 2) model.cancelQr(); route = i }, enabled = !model.busy) { Text(label) }
+            }
+            if (route == 2) QrPairUi(model)
+            if (route == 1) {
+            Text("페어링 / Pair", style = MaterialTheme.typography.titleMedium)
             if (model.diagnosis.needsPairing) Text("Android 무선 디버깅 → 페어링 코드로 기기 페어링. 새 팝업의 포트와 코드를 아래에 입력하세요.",
                 color = MaterialTheme.colorScheme.primary)
             Text("‘페어링 코드로 기기 페어링’ 팝업의 포트와 코드를 입력하세요.", style = MaterialTheme.typography.bodySmall)
@@ -161,21 +169,19 @@ private enum class Screen(val label: String) {
                 Text("페어링 후 같은 기기의 별도 연결 포트가 확인되면 자동 연결", Modifier.padding(top = 11.dp), style = MaterialTheme.typography.bodySmall)
             }
             HorizontalDivider()
-            Text("02  연결 / Connect", style = MaterialTheme.typography.titleMedium)
+            }
+            Text("기존 페어링으로 연결 / Connect using existing pairing", style = MaterialTheme.typography.titleMedium)
             Text("무선 디버깅 메인 화면의 ‘IP 주소 및 포트’를 사용하세요. 페어링 포트와 다릅니다.", style = MaterialTheme.typography.bodySmall)
             Field("연결 IP (IPv4 / IPv6)", connectHost, { connectHost = it.take(80) }, enabled = !model.busy)
             Field("연결 포트", connectPort, { connectPort = it.filter(Char::isDigit).take(5) }, true, !model.busy)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button({
-                    if (pairPort.isNotBlank() && pairPort == connectPort) {
-                        model.reportInputError(connectHost, pairPort, connectPort, IllegalArgumentException("페어링과 연결 포트는 달라야 합니다."))
-                        showDiagnosis = true
-                    } else endpoint(connectHost, connectPort) { model.connect(it, pairPort.toIntOrNull()) }
+                    endpoint(connectHost, connectPort) { model.connect(it, if (route == 1) pairPort.toIntOrNull() else null) }
                 }, enabled = !model.busy && connectPort.isNotBlank()) { Text("연결") }
                 OutlinedButton({ model.discover(false) }, enabled = !model.scanning && !model.busy) { Text("연결 포트 찾기") }
             }
             if (model.scanning) Text("로컬 mDNS 검색 중…")
-            model.findings.forEach { item ->
+            model.findings.filter { route == 1 || !it.type.contains("pairing") }.forEach { item ->
                 OutlinedButton({
                     if (item.type.contains("pairing")) {
                         pairHost = item.endpoint.host
@@ -186,7 +192,7 @@ private enum class Screen(val label: String) {
                     }
                 }, enabled = !model.busy) { Text("${item.endpoint} · ${item.name}") }
             }
-            OutlinedButton({ model.checkCandidates(connectHost, pairPort, connectPort); showDiagnosis = true }, enabled = !model.busy && connectPort.isNotBlank()) {
+            OutlinedButton({ model.checkCandidates(connectHost, if (route == 1) pairPort else "", connectPort); showDiagnosis = true }, enabled = !model.busy && connectPort.isNotBlank()) {
                 Text("같은 기기 IPv4·IPv6 TCP 검사")
             }
         }
@@ -200,6 +206,19 @@ private enum class Screen(val label: String) {
     HorizontalDivider()
     Text("연결 진단 · 페어링 코드는 기록하지 않음", style = MaterialTheme.typography.titleMedium)
     val report = buildString {
+        appendLine("버전: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        appendLine("Build ID: ${BuildConfig.RELAY_BUILD_ID} · 핫픽스: ${model.hotfixId()}")
+        appendLine("경로: ${d.route}")
+        appendLine("페어링: ${d.pairState} · 시도 ${d.pairAttemptId} · ${d.pairHost}")
+        appendLine("연결: ${d.linkState} · 시도 ${d.linkAttemptId} · ${d.linkHost}")
+        appendLine("Android 설정 비교용 공개키 지문: ${d.androidFingerprint}")
+        appendLine("등록 당시 공개키 지문: ${d.lastPairedFingerprint}")
+        appendLine("TLS 인증서 공개키 지문 일부: ${d.tlsKeyPrefix} · 키 비교 ${d.keyMatch}")
+        appendLine("인증 키 저장: ${d.keyStorage} · 저장 파일 시각 ${d.keyStoredAt}")
+        if (d.pairError.isNotBlank()) appendLine("페어링 원본 오류: ${d.pairError}")
+        if (d.connectError.isNotBlank()) appendLine("연결 원본 오류: ${d.connectError}")
+        if (d.shellEvidence.isNotBlank()) appendLine("Shell 확인 응답: ${d.shellEvidence}")
+        (d.pairTrace + d.connectionTrace).forEach { appendLine("  $it") }
         appendLine("입력 주소: ${d.input.ifBlank { "—" }} | 인터페이스: ${d.iface}")
         appendLine("페어링 포트: ${d.pairingPort ?: "—"} | 연결 포트: ${d.connectPort ?: "—"}")
         appendLine("TCP: ${d.tcp} | TLS: ${d.tls}")
