@@ -1,5 +1,8 @@
 # 변경 기록
 
+## 0.2.4 (versionCode 6)
+- Native local app metadata, scope-safe fallback, app workspace/inspector, adaptive product navigation, theme chooser and original adaptive launcher icon.
+
 ## 0.2.3 (versionCode 5)
 - 앱 관리에서 Android 사용자별 제거·복원, 데이터 보존 요청, 필터 및 작업 결과 상세 보기를 추가했습니다.
 - 확인 후 실제 ADB Shell로 작업하고, 결과와 사용자별 패키지 목록을 재검증합니다.

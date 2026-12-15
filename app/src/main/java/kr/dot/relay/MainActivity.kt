@@ -7,8 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -17,7 +15,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -28,65 +25,122 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 class MainActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        if (!BuildConfig.DEBUG) window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         if (state == null) {
             UpdateCoordinator.startup(applicationContext)
             UpdateAutomation.checkAtLaunch(applicationContext)
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Color(0xff83e0bc), onPrimary = Color(0xff04382a),
-                background = Color(0xff10151a), surface = Color(0xff161e26),
-                onSurface = Color(0xffe8eff5), onSurfaceVariant = Color(0xffb4c2d0),
-                outline = Color(0xff748393)
-            )) { Relay(viewModel()) }
+            val appearance = remember { getSharedPreferences("appearance", MODE_PRIVATE) }
+            var theme by remember { mutableStateOf(RelayTheme.entries.find { it.name == appearance.getString("theme", null) } ?: RelayTheme.SYSTEM) }
+            RelayPalette(theme) { Relay(viewModel(), theme) {
+                theme = it
+                appearance.edit().putString("theme", it.name).apply()
+            } }
         }
     }
 }
 
 private enum class Screen(val label: String) {
-    Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Updates("업데이트"), Settings("설정")
+    Overview("기기"), Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Updates("업데이트"), Settings("설정")
 }
-@Composable private fun Relay(model: RelayModel) {
-    var selected by rememberSaveable { mutableStateOf(Screen.Session) }
+@Composable private fun Relay(model: RelayModel, theme: RelayTheme, onTheme: (RelayTheme) -> Unit) {
+    var selected by rememberSaveable { mutableStateOf(Screen.Overview) }
+    var more by remember { mutableStateOf(false) }
+    val compact = listOf(Screen.Overview, Screen.Session, Screen.Apps, Screen.Terminal)
+    val secondary = listOf(Screen.Logs, Screen.Updates, Screen.Settings)
+    val tab = @Composable { page: Screen -> Text(when (page) {
+        Screen.Overview -> "01"
+        Screen.Session -> "02"
+        Screen.Apps -> "03"
+        Screen.Terminal -> ">_"
+        Screen.Logs -> "05"
+        Screen.Updates -> "06"
+        Screen.Settings -> "07"
+    }, style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 680.dp
+        val wide = maxWidth >= 720.dp
         Scaffold(
             topBar = {
-                Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                    Text("Relay ADB", style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        (if (model.expert) "EXPERT" else "STANDARD") + "   /   " +
-                            (model.device?.let { "${it.model} · ${it.endpoint}" } ?: "DISCONNECTED"),
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary
-                    )
-                    if (model.status.isNotBlank()) Text(model.status, style = MaterialTheme.typography.bodySmall)
-                    if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 5.dp))
+                Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+                    Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Relay ADB / ${selected.label}", style = MaterialTheme.typography.titleMedium)
+                            RelayTag(if (model.expert) "전문가" else "일반", model.expert)
+                        }
+                        Text(model.device?.let { "${it.model} · ${if (model.needsTrust) "확인 필요" else "연결됨"}" } ?: "연결되지 않음",
+                            style = MaterialTheme.typography.labelMedium)
+                        if (model.status.isNotBlank()) Text(model.status, style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
                 }
             },
             bottomBar = { if (!wide) NavigationBar {
-                Screen.entries.forEach { page ->
-                    NavigationBarItem(selected == page, { selected = page }, { Text(page.label) })
+                compact.forEach { page ->
+                    NavigationBarItem(selected == page, { selected = page }, icon = { tab(page) }, label = { Text(page.label) })
                 }
+                NavigationBarItem(selected in secondary, { more = true }, icon = {
+                    Box {
+                        Text("···")
+                        DropdownMenu(more, { more = false }) {
+                            secondary.forEach { page -> DropdownMenuItem({ Text(page.label) }, { selected = page; more = false }) }
+                        }
+                    }
+                }, label = { Text("더보기") })
             } }
         ) { insets ->
             Row(Modifier.padding(insets).imePadding().fillMaxSize()) {
                 if (wide) NavigationRail {
                     Screen.entries.forEach { page ->
-                        NavigationRailItem(selected == page, { selected = page }, { Text(page.label) })
+                        NavigationRailItem(selected == page, { selected = page }, icon = { tab(page) }, label = { Text(page.label) })
                     }
                 }
                 Surface(Modifier.weight(1f).fillMaxHeight()) {
                     when (selected) {
+                        Screen.Overview -> DeviceOverview(model, { selected = it })
                         Screen.Session -> ConnectionScreen(model)
-                        Screen.Apps -> PackagesScreen(model)
+                        Screen.Apps -> PackageWorkspace(model)
                         Screen.Terminal -> TerminalScreen(model)
                         Screen.Logs -> LogsScreen(model)
                         Screen.Updates -> UpdateCenter(expert = model.expert) { model.busy || model.scanning || model.terminalOpen || model.device != null }
-                        Screen.Settings -> SettingsScreen(model)
+                        Screen.Settings -> SettingsScreen(model, theme, onTheme)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable private fun DeviceOverview(model: RelayModel, open: (Screen) -> Unit) {
+    val d = model.device
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(RelayDesign.pad),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("기기 개요", style = MaterialTheme.typography.titleLarge)
+        Text(d?.model ?: "연결할 Android 기기", style = MaterialTheme.typography.headlineSmall)
+        Text(when { d == null -> "무선 디버깅에 연결하면 실제 기기 정보를 표시합니다."
+            model.needsTrust -> "대상 기기 확인이 필요합니다."
+            else -> "Wireless ADB 인증 세션 활성" })
+        if (d != null) {
+            SelectionContainer {
+                Text("엔드포인트  ${d.endpoint}\nAndroid  ${d.release} · API ${d.sdk}\n보안 패치  ${d.patch}\n사용자  ${d.user}\n셸  ${d.identity}",
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        HorizontalDivider()
+        Text("작업 공간", style = MaterialTheme.typography.titleMedium)
+        val actions = listOf(Screen.Session to "페어링 · 수동 연결 · 진단", Screen.Apps to "패키지 목록 · 앱 상세 · 사용자별 제거",
+            Screen.Terminal to "대화형 ADB 셸", Screen.Logs to "Logcat 스냅샷",
+            Screen.Updates to "버전 확인 · 서명 검증 · 업데이트")
+        actions.forEach { (screen, detail) ->
+            OutlinedButton({ open(screen) }, Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f).padding(vertical = 3.dp)) {
+                    Text(screen.label, style = MaterialTheme.typography.titleSmall)
+                    Text(detail, style = MaterialTheme.typography.bodySmall)
+                }
+                Text("›")
             }
         }
     }
@@ -235,113 +289,15 @@ private enum class Screen(val label: String) {
     SelectionContainer { Text(report, style = MaterialTheme.typography.bodySmall) }
 }
 
-@Composable private fun PackagesScreen(model: RelayModel) {
-    val d = model.device?.takeUnless { model.needsTrust }
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(0) }
-    var menu by remember { mutableStateOf(false) }
-    var filters by remember { mutableStateOf(false) }
-    var pending by remember(d, model.packageUser, model.expert) { mutableStateOf<Pair<PackageEntry, PackageAction>?>(null) }
-    var keep by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf(false) }
-    val filtersText = listOf("설치됨", "시스템", "사용자 앱", "비활성화", "사용자에서 제거됨")
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("앱 관리자 / App manager", style = MaterialTheme.typography.titleLarge)
-        Text("일반 모드는 조회 전용. 제거·복원은 전문가 모드에서 실행합니다.", style = MaterialTheme.typography.bodySmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Button({ model.refreshPackages() }, enabled = d != null && !model.busy) { Text("목록 갱신") }
-            Box {
-                OutlinedButton({ menu = true }, enabled = !model.busy && model.packageUsers.isNotEmpty()) {
-                    Text("사용자 ${model.packageUser ?: d?.user ?: "—"}")
-                }
-                DropdownMenu(menu, { menu = false }) {
-                    model.packageUsers.forEach { u -> DropdownMenuItem(text = { Text("Android 사용자 $u") },
-                        onClick = { menu = false; model.refreshPackages(u) }) }
-                }
-            }
-        }
-        Field("패키지 검색", query, { query = it.take(255) })
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box {
-                OutlinedButton({ filters = true }) { Text(filtersText[filter]) }
-                DropdownMenu(filters, { filters = false }) {
-                    filtersText.forEachIndexed { index, name -> DropdownMenuItem(text = { Text(name) },
-                        onClick = { filter = index; filters = false }) }
-                }
-            }
-            if (model.packageResult.isNotBlank()) TextButton({ result = true }) { Text("작업 결과") }
-        }
-        val entries = model.packages.filter { p -> p.name.contains(query, true) && when (filter) {
-            1 -> p.installed && p.system
-            2 -> p.installed && !p.system
-            3 -> p.installed && p.disabled
-            4 -> !p.installed && p.system
-            else -> p.installed
-        } }
-        LazyColumn(Modifier.weight(1f)) {
-            items(entries, key = { it.name }) { p ->
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(p.name, fontFamily = FontFamily.Monospace)
-                    Text((if (p.system) "시스템" else "사용자 앱") + " / " +
-                        (if (!p.installed) "사용자에서 제거됨" else if (p.disabled) "비활성" else "활성"),
-                        style = MaterialTheme.typography.labelSmall)
-                    if (model.expert) Row {
-                        if (p.installed) TextButton({ pending = p to PackageAction.TOGGLE }, enabled = d != null && !model.busy) {
-                            Text(if (p.disabled) "활성화" else "비활성화")
-                        }
-                        TextButton({ keep = false; pending = p to if (p.installed) PackageAction.REMOVE else PackageAction.RESTORE },
-                            enabled = d != null && !model.busy) {
-                            Text(if (p.installed) "제거" else "복원")
-                        }
-                    }
-                    HorizontalDivider()
-                }
-            }
-        }
-    }
-    val user = model.packageUser
-    val request = pending
-    if (request != null && d != null && user != null) {
-        val (p, action) = request
-        val retainData = action == PackageAction.REMOVE && keep
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text(when (action) {
-                PackageAction.REMOVE -> "선택한 사용자에서 제거"
-                PackageAction.RESTORE -> "기존 시스템 패키지 복원"
-                PackageAction.TOGGLE -> "활성 상태 변경"
-            }) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text("${d.endpoint} · Android 사용자 $user\n${p.name}")
-                    Text(PackageLifecycle.command(user, p.name, action, retainData, p.disabled), fontFamily = FontFamily.Monospace)
-                    if (action == PackageAction.REMOVE) {
-                        Row { Checkbox(keep, { keep = it }); Text("데이터 보존 요청") }
-                        Text(if (p.system) "시스템 파티션의 APK는 삭제하지 않습니다." else
-                            "일반 앱은 APK를 다시 설치해야 할 수 있습니다.")
-                    }
-                    Text("핵심 앱 변경으로 화면, 입력 또는 ADB 연결이 끊길 수 있습니다. 데이터와 기존 설정 복구는 보장되지 않습니다.")
-                }
-            },
-            confirmButton = { Button({
-                pending = null; model.managePackage(d, user, p, action, retainData)
-            }, enabled = model.expert && !model.busy) { Text("대상 확인 후 실행") } },
-            dismissButton = { TextButton({ pending = null }) { Text("취소") } }
-        )
-    }
-    if (result && model.packageResult.isNotBlank()) AlertDialog(
-        onDismissRequest = { result = false }, title = { Text("작업 결과") },
-        text = { SelectionContainer { Text(model.packageResult, Modifier.verticalScroll(rememberScrollState())) } },
-        confirmButton = { TextButton({ result = false }) { Text("닫기") } }
-    )
-}
 @Composable private fun TerminalScreen(model: RelayModel) {
     var entry by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     LaunchedEffect(model.terminal) { scroll.scrollTo(scroll.maxValue) }
     Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Text("대화형 셸 / Interactive shell", style = MaterialTheme.typography.titleLarge)
+        Text("터미널", style = MaterialTheme.typography.titleLarge)
+        Text(model.device?.let { "${it.model} · 사용자 ${it.user} · ${if (model.terminalOpen) "세션 열림" else "세션 닫힘"}" }
+            ?: "연결된 기기가 없습니다.", style = MaterialTheme.typography.labelMedium)
         Text("전문가 모드 전용 · 텍스트 출력. 전체화면 TUI를 지원하지 않습니다.")
         if (!model.terminalOpen) Button({ confirm = true }, enabled = model.expert && !model.needsTrust && model.device != null && !model.busy) {
             Text("셸 열기")
@@ -368,14 +324,14 @@ private enum class Screen(val label: String) {
 @Composable private fun LogsScreen(model: RelayModel) {
     Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Logcat 스냅샷", style = MaterialTheme.typography.titleLarge)
-        Text("최근 최대 200개. 로그는 저장하거나 전송하지 않습니다.")
+        Text("최근 로그 스냅샷. 저장하거나 전송하지 않습니다.")
         Button(model::logs, enabled = model.device != null && !model.needsTrust && !model.busy) { Text("읽기") }
         Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             SelectionContainer { Text(model.log, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
-@Composable private fun SettingsScreen(model: RelayModel) {
+@Composable private fun SettingsScreen(model: RelayModel, theme: RelayTheme, onTheme: (RelayTheme) -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val identity by produceState<BuildIdentity?>(null, context) {
@@ -385,7 +341,18 @@ private enum class Screen(val label: String) {
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("실행 정책 / Run policy", style = MaterialTheme.typography.titleLarge)
+        Text("설정", style = MaterialTheme.typography.titleLarge)
+        var themeMenu by remember { mutableStateOf(false) }
+        Box {
+            OutlinedButton({ themeMenu = true }) { Text("테마 · ${theme.title}") }
+            DropdownMenu(themeMenu, { themeMenu = false }) {
+                RelayTheme.entries.filter { it != RelayTheme.DYNAMIC || android.os.Build.VERSION.SDK_INT >= 31 }.forEach { t ->
+                    DropdownMenuItem({ Text(t.title) }, { onTheme(t); themeMenu = false })
+                }
+            }
+        }
+        HorizontalDivider()
+        Text("실행 정책", style = MaterialTheme.typography.titleMedium)
         SelectionContainer {
             Text("앱 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n빌드 ${BuildConfig.RELAY_BUILD_ID}\n" +
                 "Git ${BuildConfig.RELAY_GIT_SHA}\nADB ${BuildConfig.RELAY_ADB_ENGINE} · Update ${BuildConfig.RELAY_HOTFIX_ENGINE}\n" +

@@ -1,9 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-  <application android:allowBackup="false" android:label="${relayAppLabel}" android:theme="@style/AppTheme">
+  <application android:icon="@mipmap/ic_relay" android:roundIcon="@mipmap/ic_relay" android:allowBackup="false" android:label="${relayAppLabel}" android:theme="@style/AppTheme">
     <service android:name=".RelayUpdateJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true"/>
     <receiver android:name=".RelayUpdateResultReceiver" android:exported="false"/>
     <provider android:name="androidx.core.content.FileProvider"

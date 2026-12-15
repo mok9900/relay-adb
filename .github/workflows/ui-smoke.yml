@@ -1,0 +1,46 @@
+name: Android UI smoke
+on:
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'qa/**'
+      - '.github/workflows/ui-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ui-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+      - name: Install Android image and tools
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
+      - name: Launch isolated Android emulator
+        run: |
+          mkdir -p ui-evidence
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          echo no | avdmanager create avd -n RelayUiApi30 -k 'system-images;android-30;default;x86_64' --force
+          nohup emulator -avd RelayUiApi30 -port 5562 -no-window -no-snapshot -gpu swiftshader_indirect -no-audio -no-boot-anim > ui-evidence/boot.log 2>&1 </dev/null &
+      - name: Compile debug build
+        run: ./gradlew :app:assembleDebug
+      - name: Verify app and capture screenshots
+        run: |
+          timeout 300 bash -c 'until [[ "$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 4; done'
+          bash qa/ui-smoke.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: relay-ui-evidence
+          path: ui-evidence
