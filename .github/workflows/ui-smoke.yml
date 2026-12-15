@@ -25,7 +25,20 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
       - name: Install Android image and tools
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
+        run: |
+          sdk="$RUNNER_TEMP/ui-sdk"
+          mkdir -p "$sdk/cmdline-tools"
+          curl -fL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$RUNNER_TEMP/cmdline-tools.zip"
+          printf '%s  %s\n' 5fdcc763663eefb86a5b8879697aa6088b041e70 "$RUNNER_TEMP/cmdline-tools.zip" | sha1sum -c -
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/ui-tools"
+          mv "$RUNNER_TEMP/ui-tools/cmdline-tools" "$sdk/cmdline-tools/19.0"
+          sm="$sdk/cmdline-tools/19.0/bin/sdkmanager"
+          set +o pipefail
+          yes | "$sm" --sdk_root="$sdk" --licenses >/dev/null
+          set -o pipefail
+          "$sm" --sdk_root="$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk/cmdline-tools/19.0/bin" "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
       - name: Launch isolated Android emulator
         run: |
           mkdir -p ui-evidence
