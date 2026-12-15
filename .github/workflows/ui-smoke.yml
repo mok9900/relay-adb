@@ -1,5 +1,8 @@
 name: Android UI smoke
 on:
+  push:
+    branches: [main]
+    paths: ['qa/**', '.github/workflows/ui-smoke.yml']
   pull_request:
     paths:
       - 'app/**'
@@ -44,13 +47,28 @@ jobs:
           mkdir -p ui-evidence
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
-          echo no | avdmanager create avd -n RelayUiApi30 -k 'system-images;android-30;default;x86_64' --force
+          export ANDROID_USER_HOME="$RUNNER_TEMP/relay-android-user"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_SDK_HOME="$RUNNER_TEMP/relay-legacy-home"
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_SDK_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_EMULATOR_HOME=%s\nANDROID_AVD_HOME=%s\nANDROID_SDK_HOME=%s\n' \
+            "$ANDROID_USER_HOME" "$ANDROID_EMULATOR_HOME" "$ANDROID_AVD_HOME" "$ANDROID_SDK_HOME" >> "$GITHUB_ENV"
+          echo no | avdmanager --verbose create avd -n RelayUiApi30 -p "$ANDROID_AVD_HOME/RelayUiApi30.avd" -k 'system-images;android-30;default;x86_64' --force
+          if [[ ! -f "$ANDROID_AVD_HOME/RelayUiApi30.ini" ]]; then
+            test -f "$ANDROID_AVD_HOME/RelayUiApi30.avd/config.ini"
+            printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/RelayUiApi30.avd\ntarget=android-30\n' "$ANDROID_AVD_HOME/RelayUiApi30.avd" > "$ANDROID_AVD_HOME/RelayUiApi30.ini"
+          fi
+          emulator -list-avds | grep -Fx RelayUiApi30
+          adb start-server
           nohup emulator -avd RelayUiApi30 -port 5562 -no-window -no-snapshot -gpu swiftshader_indirect -no-audio -no-boot-anim > ui-evidence/boot.log 2>&1 </dev/null &
+          ep=$!
+          printf 'RELAY_EMU_PID=%s\n' "$ep" >> "$GITHUB_ENV"
       - name: Compile debug build
         run: ./gradlew :app:assembleDebug
       - name: Verify app and capture screenshots
         run: |
-          timeout 300 bash -c 'until [[ "$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 4; done'
+          timeout 300 bash -c 'until [[ "$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do kill -0 "$RELAY_EMU_PID" || { cat ui-evidence/boot.log; exit 12; }; sleep 4; done'
           bash qa/ui-smoke.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
