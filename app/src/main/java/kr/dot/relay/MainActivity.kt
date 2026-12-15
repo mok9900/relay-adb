@@ -15,6 +15,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.luminance
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -34,10 +36,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appearance = remember { getSharedPreferences("appearance", MODE_PRIVATE) }
             var theme by remember { mutableStateOf(RelayTheme.entries.find { it.name == appearance.getString("theme", null) } ?: RelayTheme.SYSTEM) }
-            RelayPalette(theme) { Relay(viewModel(), theme) {
-                theme = it
-                appearance.edit().putString("theme", it.name).apply()
-            } }
+            RelayPalette(theme) {
+                val showDarkSystemText = MaterialTheme.colorScheme.surface.luminance() > .5f
+                SideEffect {
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = showDarkSystemText
+                        isAppearanceLightNavigationBars = showDarkSystemText
+                    }
+                }
+                Relay(viewModel(), theme) {
+                    theme = it
+                    appearance.edit().putString("theme", it.name).apply()
+                }
+            }
         }
     }
 }
@@ -50,15 +61,7 @@ private enum class Screen(val label: String) {
     var more by remember { mutableStateOf(false) }
     val compact = listOf(Screen.Overview, Screen.Session, Screen.Apps, Screen.Terminal)
     val secondary = listOf(Screen.Logs, Screen.Updates, Screen.Settings)
-    val tab = @Composable { page: Screen -> Text(when (page) {
-        Screen.Overview -> "01"
-        Screen.Session -> "02"
-        Screen.Apps -> "03"
-        Screen.Terminal -> ">_"
-        Screen.Logs -> "05"
-        Screen.Updates -> "06"
-        Screen.Settings -> "07"
-    }, style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace) }
+    val tab = @Composable { page: Screen -> RelayNavGlyph(page.ordinal) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
         Scaffold(

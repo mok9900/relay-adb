@@ -53,3 +53,30 @@ internal enum class RelayTheme(val title: String) {
         Text(text, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
+
+@Composable internal fun RelayNavGlyph(page: Int) {
+    val ink = LocalContentColor.current
+    androidx.compose.foundation.Canvas(Modifier.size(22.dp)) {
+        val f = size.width / 24f
+        val w = 1.65f * f
+        fun point(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x * f, y * f)
+        fun line(x: Float, y: Float, xx: Float, yy: Float) = drawLine(ink,point(x,y),point(xx,yy),w,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        fun box(x: Float,y: Float, width: Float,height: Float) =
+            drawRoundRect(ink,point(x,y),androidx.compose.ui.geometry.Size(width*f,height*f),
+                androidx.compose.ui.geometry.CornerRadius(1.8f*f),style=androidx.compose.ui.graphics.drawscope.Stroke(w))
+        when (page) {
+            0 -> { box(5f,3f,14f,18f); line(10f,17f,14f,17f) }
+            1 -> { box(3f,8f,11f,8f); box(10f,4f,11f,8f) }
+            2 -> { box(4f,4f,6f,6f); box(14f,4f,6f,6f); box(4f,14f,6f,6f); box(14f,14f,6f,6f) }
+            3 -> { box(3f,4f,18f,16f); line(7f,9f,10f,12f); line(10f,12f,7f,15f); line(13f,15f,17f,15f) }
+            4 -> { box(5f,3f,14f,18f); for(y in listOf(8f,12f,16f)) line(8f,y,16f,y) }
+            5 -> { line(12f,4f,12f,16f); line(7f,11f,12f,16f); line(12f,16f,17f,11f); line(5f,20f,19f,20f) }
+            else -> {
+                for (y in listOf(6f,12f,18f)) line(4f,y,20f,y)
+                drawCircle(ink,2.2f*f,point(8f,6f)); drawCircle(ink,2.2f*f,point(15f,12f))
+                drawCircle(ink,2.2f*f,point(10f,18f))
+            }
+        }
+    }
+}

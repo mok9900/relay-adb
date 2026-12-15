@@ -211,6 +211,7 @@ private fun AppMetadata?.display(): String? = this?.launcherLabel ?: this?.label
     // A confirmation must remain keyed to the live device, user, and current immutable row.
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
+        val compactHeight = maxHeight < 420.dp
         BackHandler(!wide && current != null) { selected = null }
         if (!wide && current != null) Column {
             TextButton({ selected = null }) { Text("‹  앱 목록") }
@@ -220,7 +221,7 @@ private fun AppMetadata?.display(): String? = this?.launcherLabel ?: this?.label
                 Text("앱 관리자", style = MaterialTheme.typography.titleLarge)
                 Text(d?.let { "${it.model} · 연결됨 · 사용자 ${user ?: it.user}" } ?: "연결된 기기가 없습니다.",
                     style = MaterialTheme.typography.bodySmall)
-                Text("설치 ${counts[0]} · 사용자 앱 ${counts[1]} · 시스템 ${counts[2]}\n비활성 ${counts[3]} · 제거됨 ${counts[4]}",
+                if (!compactHeight) Text("설치 ${counts[0]} · 사용자 앱 ${counts[1]} · 시스템 ${counts[2]}\n비활성 ${counts[3]} · 제거됨 ${counts[4]}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilledTonalButton({ model.refreshPackages() }, enabled = d != null && !model.busy) { Text("새로고침") }
@@ -277,7 +278,7 @@ private fun AppMetadata?.display(): String? = this?.launcherLabel ?: this?.label
                     }
                 }
                 if (model.packageResult.isNotBlank()) TextButton({ result = true }) { Text("최근 작업 결과") }
-                if (all.isNotEmpty() && metadata.size < installedCount(all))
+                if (!compactHeight && all.isNotEmpty() && metadata.size < installedCount(all))
                     Text("확인 가능한 이름·아이콘만 표시합니다. ADB 목록은 유지됩니다.", style = MaterialTheme.typography.bodySmall)
                 if (entries.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text(if (model.busy) "목록을 읽고 있습니다…" else if (all.isEmpty()) "연결 후 목록을 새로고침하세요." else "조건에 맞는 앱이 없습니다.")
