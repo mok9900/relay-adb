@@ -238,34 +238,101 @@ private enum class Screen(val label: String) {
 @Composable private fun PackagesScreen(model: RelayModel) {
     val d = model.device?.takeUnless { model.needsTrust }
     var query by rememberSaveable { mutableStateOf("") }
-    var pending by remember(d) { mutableStateOf<PackageEntry?>(null) }
-    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("패키지 / Packages", style = MaterialTheme.typography.titleLarge)
-        Text("현재 Android 사용자 기준. 일반 모드는 읽기 전용입니다.", style = MaterialTheme.typography.bodySmall)
-        Button(model::refreshPackages, enabled = d != null && !model.busy) { Text("목록 읽기") }
-        Field("패키지 검색", query, { query = it.take(128) })
+    var filter by rememberSaveable { mutableStateOf(0) }
+    var menu by remember { mutableStateOf(false) }
+    var filters by remember { mutableStateOf(false) }
+    var pending by remember(d, model.packageUser, model.expert) { mutableStateOf<Pair<PackageEntry, PackageAction>?>(null) }
+    var keep by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf(false) }
+    val filtersText = listOf("설치됨", "시스템", "사용자 앱", "비활성화", "사용자에서 제거됨")
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("앱 관리자 / App manager", style = MaterialTheme.typography.titleLarge)
+        Text("일반 모드는 조회 전용. 제거·복원은 전문가 모드에서 실행합니다.", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Button({ model.refreshPackages() }, enabled = d != null && !model.busy) { Text("목록 갱신") }
+            Box {
+                OutlinedButton({ menu = true }, enabled = !model.busy && model.packageUsers.isNotEmpty()) {
+                    Text("사용자 ${model.packageUser ?: d?.user ?: "—"}")
+                }
+                DropdownMenu(menu, { menu = false }) {
+                    model.packageUsers.forEach { u -> DropdownMenuItem(text = { Text("Android 사용자 $u") },
+                        onClick = { menu = false; model.refreshPackages(u) }) }
+                }
+            }
+        }
+        Field("패키지 검색", query, { query = it.take(255) })
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box {
+                OutlinedButton({ filters = true }) { Text(filtersText[filter]) }
+                DropdownMenu(filters, { filters = false }) {
+                    filtersText.forEachIndexed { index, name -> DropdownMenuItem(text = { Text(name) },
+                        onClick = { filter = index; filters = false }) }
+                }
+            }
+            if (model.packageResult.isNotBlank()) TextButton({ result = true }) { Text("작업 결과") }
+        }
+        val entries = model.packages.filter { p -> p.name.contains(query, true) && when (filter) {
+            1 -> p.installed && p.system
+            2 -> p.installed && !p.system
+            3 -> p.installed && p.disabled
+            4 -> !p.installed && p.system
+            else -> p.installed
+        } }
         LazyColumn(Modifier.weight(1f)) {
-            items(model.packages.filter { it.name.contains(query, ignoreCase = true) }, key = { it.name }) { p ->
-                Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+            items(entries, key = { it.name }) { p ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                     Text(p.name, fontFamily = FontFamily.Monospace)
-                    Text((if (p.system) "시스템" else "사용자 앱") + "  /  " + (if (p.disabled) "비활성" else "활성"),
+                    Text((if (p.system) "시스템" else "사용자 앱") + " / " +
+                        (if (!p.installed) "사용자에서 제거됨" else if (p.disabled) "비활성" else "활성"),
                         style = MaterialTheme.typography.labelSmall)
-                    if (model.expert) TextButton({ pending = p }, enabled = d != null && !model.busy) {
-                        Text(if (p.disabled) "활성화" else "비활성화")
+                    if (model.expert) Row {
+                        if (p.installed) TextButton({ pending = p to PackageAction.TOGGLE }, enabled = d != null && !model.busy) {
+                            Text(if (p.disabled) "활성화" else "비활성화")
+                        }
+                        TextButton({ keep = false; pending = p to if (p.installed) PackageAction.REMOVE else PackageAction.RESTORE },
+                            enabled = d != null && !model.busy) {
+                            Text(if (p.installed) "제거" else "복원")
+                        }
                     }
                     HorizontalDivider()
                 }
             }
         }
     }
-    val p = pending
-    if (p != null && d != null) AlertDialog(
-        onDismissRequest = { pending = null },
-        title = { Text("패키지 상태를 변경할까요?") },
-        text = { Text("${d.endpoint} · Android User ${d.user}\n" + PackageOps.setEnabled(d.user, p.name, p.disabled) +
-            "\n\n핵심 앱을 변경하면 화면, 입력 또는 ADB 연결이 끊길 수 있습니다. 복구를 보장하지 않습니다.") },
-        confirmButton = { Button({ pending = null; model.toggle(d, p) }, enabled = model.expert && !model.busy) { Text("대상 확인 후 실행") } },
-        dismissButton = { TextButton({ pending = null }) { Text("취소") } }
+    val user = model.packageUser
+    val request = pending
+    if (request != null && d != null && user != null) {
+        val (p, action) = request
+        val retainData = action == PackageAction.REMOVE && keep
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text(when (action) {
+                PackageAction.REMOVE -> "선택한 사용자에서 제거"
+                PackageAction.RESTORE -> "기존 시스템 패키지 복원"
+                PackageAction.TOGGLE -> "활성 상태 변경"
+            }) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("${d.endpoint} · Android 사용자 $user\n${p.name}")
+                    Text(PackageLifecycle.command(user, p.name, action, retainData, p.disabled), fontFamily = FontFamily.Monospace)
+                    if (action == PackageAction.REMOVE) {
+                        Row { Checkbox(keep, { keep = it }); Text("데이터 보존 요청") }
+                        Text(if (p.system) "시스템 파티션의 APK는 삭제하지 않습니다." else
+                            "일반 앱은 APK를 다시 설치해야 할 수 있습니다.")
+                    }
+                    Text("핵심 앱 변경으로 화면, 입력 또는 ADB 연결이 끊길 수 있습니다. 데이터와 기존 설정 복구는 보장되지 않습니다.")
+                }
+            },
+            confirmButton = { Button({
+                pending = null; model.managePackage(d, user, p, action, retainData)
+            }, enabled = model.expert && !model.busy) { Text("대상 확인 후 실행") } },
+            dismissButton = { TextButton({ pending = null }) { Text("취소") } }
+        )
+    }
+    if (result && model.packageResult.isNotBlank()) AlertDialog(
+        onDismissRequest = { result = false }, title = { Text("작업 결과") },
+        text = { SelectionContainer { Text(model.packageResult, Modifier.verticalScroll(rememberScrollState())) } },
+        confirmButton = { TextButton({ result = false }) { Text("닫기") } }
     )
 }
 @Composable private fun TerminalScreen(model: RelayModel) {

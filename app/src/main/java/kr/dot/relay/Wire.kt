@@ -37,7 +37,7 @@ object ShellV2 {
     }
 }
 
-data class PackageEntry(val name: String, val system: Boolean, val disabled: Boolean)
+data class PackageEntry(val name: String, val system: Boolean, val disabled: Boolean, val installed: Boolean = true)
 object PackageOps {
     private val namePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*){0,32}")
     fun parse(result: String): Set<String> =

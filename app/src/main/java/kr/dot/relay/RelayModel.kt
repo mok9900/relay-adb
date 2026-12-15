@@ -52,6 +52,9 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
     fun updatePairingCode(value: String) {
         pairingCode = value.filter { it in '0'..'9' }.take(6)
     }
+    var packageUser by mutableStateOf<Int?>(null); private set
+    var packageUsers by mutableStateOf<List<Int>>(emptyList()); private set
+    var packageResult by mutableStateOf(""); private set
     var packages by mutableStateOf<List<PackageEntry>>(emptyList()); private set
     var log by mutableStateOf(""); private set
     var terminal by mutableStateOf(""); private set
@@ -143,7 +146,7 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 if (ticket == generation) {
                     val active = transport?.let { runCatching { it.isConnected }.getOrDefault(false) } == true
-                    if (!active) { device = null; packages = emptyList(); log = ""; needsTrust = false }
+                    if (!active) { device = null; clearPackages(); log = ""; needsTrust = false }
                     status = (e.message ?: e.javaClass.simpleName).take(300)
                 }
             } finally { if (ticket == generation) busy = false }
@@ -393,42 +396,61 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         stopTerminal()
         val t = transport
-        device = null; needsTrust = false; packages = emptyList(); log = ""; terminal = ""
+        device = null; needsTrust = false; clearPackages(); log = ""; terminal = ""
         task("Disconnecting…", { t?.disconnect(); transport = null }) {
             diagnosis = diagnosis.copy(linkState = LinkPhase.CONNECTION_LOST.label)
             status = "연결 해제 / Disconnected"
         }
     }
-    private fun readPackages(t: Transport, user: Int): List<PackageEntry> {
-        fun get(flag: String): Set<String> {
-            val r = t.run("pm list packages $flag --user $user")
-            if (r.exit != 0 || r.truncated) throw IOException(r.stderr.ifBlank { "Package list unavailable." })
-            return PackageOps.parse(r.stdout)
-        }
-        val all = get(""); val sys = get("-s"); val disabled = get("-d")
-        if (all.isEmpty()) throw IOException("No package listing returned.")
-        return all.sorted().map { PackageEntry(it, it in sys, it in disabled) }
+    private fun clearPackages() {
+        packages = emptyList(); packageUser = null; packageUsers = emptyList(); packageResult = ""
     }
-    fun refreshPackages() {
+    private fun rows(s: PackageSnapshot) = (s.installed + s.system).sorted().map {
+        PackageEntry(it, it in s.system, it in s.disabled, it in s.installed)
+    }
+    fun refreshPackages(selected: Int? = null) {
         val d = device ?: return
         val t = transport ?: return
         if (needsTrust) return
-        task("Reading packages…", { readPackages(t, d.user) }) {
-            packages = it; status = "${it.size} packages · User ${d.user}"
+        val user = selected ?: packageUser ?: d.user
+        if (user != d.user && user !in packageUsers) return
+        task("Reading packages…", {
+            val result = t.run("pm list users")
+            val users = if (result.exit == 0 && !result.truncated && result.stderr.isBlank()) {
+                PackageLifecycle.users(result.stdout)
+            } else emptySet()
+            check(user == d.user || user in users) { "선택한 Android 사용자를 확인할 수 없습니다." }
+            (users + d.user).sorted() to rows(PackageLifecycle.snapshot(user) { t.run(it) })
+        }) { (users, data) ->
+            packageUser = user; packageUsers = users; packages = data
+            status = "${data.count { it.installed }} packages · User $user"
         }
     }
-    fun toggle(d: Device, p: PackageEntry) {
+    fun managePackage(d: Device, user: Int, p: PackageEntry, action: PackageAction, keep: Boolean) {
         val t = transport ?: return
-        if (device != d || needsTrust || !expert || packages.find { it.name == p.name } != p) return
+        if (device != d || needsTrust || !expert || busy || packageUser != user ||
+            packages.find { it.name == p.name } != p) return
         task("Running package operation…", {
-            val cmd = PackageOps.setEnabled(d.user, p.name, p.disabled)
-            val r = t.run(cmd)
-            val after = readPackages(t, d.user)
-            val matches = after.any { it.name == p.name && it.disabled != p.disabled }
-            Triple(after, matches && r.exit == 0, "exit=${r.exit} · ${(r.stdout + r.stderr).trim().take(300)}")
-        }) { (data, ok, details) ->
-            packages = data
-            status = "${if (ok) "변경 확인 / Verified" else "변경 미확인 / Not verified"} · $details"
+            val cmd = PackageLifecycle.command(user, p.name, action, keep, p.disabled)
+            val before = PackageLifecycle.snapshot(user) { t.run(it) }
+            check(PackageLifecycle.isEligible(before, p.name, action, p.disabled)) {
+                "패키지 상태가 바뀌었습니다. 목록을 새로 읽어 주세요."
+            }
+            val result = t.run(cmd, 30)
+            val details = "$cmd\nexit=${result.exit} · ${if (result.truncated) "출력 잘림" else ""}" +
+                "\nstdout: ${result.stdout.trim().take(750)}\nstderr: ${result.stderr.trim().take(750)}"
+            val after = try {
+                PackageLifecycle.snapshot(user) { t.run(it) }
+            } catch (e: Exception) {
+                return@task Pair(null, "명령 이후 상태 재조회 실패 · 성공 미확인: ${safeError(e)}\n$details")
+            }
+            val verified = PackageLifecycle.acknowledged(result, action, p.name, user) &&
+                after.verification(p.name, action, p.disabled)
+            rows(after) to "${if (verified) "변경 확인 / Verified" else "변경 미확인 / Not verified"}\n$details"
+        }) { (data, details) ->
+            packages = data.orEmpty()
+            packageResult = details
+            status = details.substringBefore('\n')
         }
     }
     fun logs() {
