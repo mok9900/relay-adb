@@ -50,15 +50,34 @@ jobs:
           export ANDROID_USER_HOME="$RUNNER_TEMP/relay-android-user"
           export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
-          export ANDROID_SDK_HOME="$RUNNER_TEMP/relay-legacy-home"
-          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_SDK_HOME"
-          printf 'ANDROID_USER_HOME=%s\nANDROID_EMULATOR_HOME=%s\nANDROID_AVD_HOME=%s\nANDROID_SDK_HOME=%s\n' \
-            "$ANDROID_USER_HOME" "$ANDROID_EMULATOR_HOME" "$ANDROID_AVD_HOME" "$ANDROID_SDK_HOME" >> "$GITHUB_ENV"
-          echo no | avdmanager --verbose create avd -n RelayUiApi30 -p "$ANDROID_AVD_HOME/RelayUiApi30.avd" -k 'system-images;android-30;default;x86_64' --force
-          if [[ ! -f "$ANDROID_AVD_HOME/RelayUiApi30.ini" ]]; then
-            test -f "$ANDROID_AVD_HOME/RelayUiApi30.avd/config.ini"
-            printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/RelayUiApi30.avd\ntarget=android-30\n' "$ANDROID_AVD_HOME/RelayUiApi30.avd" > "$ANDROID_AVD_HOME/RelayUiApi30.ini"
-          fi
+          unset ANDROID_SDK_HOME
+          avd="$ANDROID_AVD_HOME/RelayUiApi30.avd"
+          mkdir -p "$avd"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_EMULATOR_HOME=%s\nANDROID_AVD_HOME=%s\n' \
+            "$ANDROID_USER_HOME" "$ANDROID_EMULATOR_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/RelayUiApi30.avd\ntarget=android-30\n' "$avd" > "$ANDROID_AVD_HOME/RelayUiApi30.ini"
+          test -f "$ANDROID_HOME/system-images/android-30/default/x86_64/system.img"
+          cat > "$avd/config.ini" <<'AVDEOF'
+          AvdId=RelayUiApi30
+          avd.ini.displayname=Relay UI API 30
+          avd.ini.encoding=UTF-8
+          abi.type=x86_64
+          hw.cpu.arch=x86_64
+          hw.cpu.ncore=2
+          hw.gpu.enabled=yes
+          hw.gpu.mode=swiftshader_indirect
+          hw.keyboard=yes
+          hw.lcd.height=1200
+          hw.lcd.width=720
+          hw.lcd.density=240
+          hw.ramSize=1536
+          disk.dataPartition.size=2147483648
+          fastboot.forceColdBoot=yes
+          image.sysdir.1=system-images/android-30/default/x86_64/
+          tag.id=default
+          tag.display=Android Open Source Project
+          PlayStore.enabled=false
+          AVDEOF
           emulator -list-avds | grep -Fx RelayUiApi30
           adb start-server
           nohup emulator -avd RelayUiApi30 -port 5562 -no-window -no-snapshot -gpu swiftshader_indirect -no-audio -no-boot-anim > ui-evidence/boot.log 2>&1 </dev/null &
