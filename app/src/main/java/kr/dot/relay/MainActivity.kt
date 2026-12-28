@@ -54,13 +54,14 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Screen(val label: String) {
-    Overview("기기"), Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Updates("업데이트"), Settings("설정")
+    Overview("기기"), Session("연결"), Apps("앱"), Terminal("셸"), Logs("로그"), Updates("업데이트"), Settings("설정"), Backup("백업")
 }
 @Composable private fun Relay(model: RelayModel, theme: RelayTheme, onTheme: (RelayTheme) -> Unit) {
+    val backup: BackupCenterModel = viewModel()
     var selected by rememberSaveable { mutableStateOf(Screen.Overview) }
     var more by remember { mutableStateOf(false) }
     val compact = listOf(Screen.Overview, Screen.Session, Screen.Apps, Screen.Terminal)
-    val secondary = listOf(Screen.Logs, Screen.Updates, Screen.Settings)
+    val secondary = listOf(Screen.Logs, Screen.Updates, Screen.Settings, Screen.Backup)
     val tab = @Composable { page: Screen -> RelayNavGlyph(page.ordinal) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
@@ -108,8 +109,9 @@ private enum class Screen(val label: String) {
                         Screen.Apps -> PackageWorkspace(model)
                         Screen.Terminal -> TerminalScreen(model)
                         Screen.Logs -> LogsScreen(model)
-                        Screen.Updates -> UpdateCenter(expert = model.expert) { model.busy || model.scanning || model.terminalOpen || model.device != null }
+                        Screen.Updates -> UpdateCenter(expert = model.expert) { backup.active || model.busy || model.scanning || model.terminalOpen || model.device != null }
                         Screen.Settings -> SettingsScreen(model, theme, onTheme)
+                        Screen.Backup -> BackupCenter(backup)
                     }
                 }
             }
@@ -136,7 +138,7 @@ private enum class Screen(val label: String) {
         Text("작업 공간", style = MaterialTheme.typography.titleMedium)
         val actions = listOf(Screen.Session to "페어링 · 수동 연결 · 진단", Screen.Apps to "패키지 목록 · 앱 상세 · 사용자별 제거",
             Screen.Terminal to "대화형 ADB 셸", Screen.Logs to "Logcat 스냅샷",
-            Screen.Updates to "버전 확인 · 서명 검증 · 업데이트")
+            Screen.Updates to "버전 확인 · 서명 검증 · 업데이트", Screen.Backup to "암호화 백업 · 파일 복원")
         actions.forEach { (screen, detail) ->
             OutlinedButton({ open(screen) }, Modifier.fillMaxWidth()) {
                 Column(Modifier.weight(1f).padding(vertical = 3.dp)) {

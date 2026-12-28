@@ -1,0 +1,327 @@
+package kr.dot.relay
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kr.dot.relay.backup.*
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+
+internal data class SelectedBackupFile(val uri: Uri, val name: String, val bytes: Long, val mime: String)
+
+internal object BackupFileSelection {
+    private val supportedExtensions = setOf("jpg","jpeg","png","webp","gif","heic","heif","dng","mp4","mov","mkv","webm",
+        "mp3","wav","m4a","aac","flac","ogg","pdf","txt","csv","docx","xlsx","pptx","odt","ods","odp")
+    private val forbidden = Regex("(?i)(password|passwd|cookie|token|credential|secret|keystore|private.?key|session|auth)")
+    fun validate(name: String): String {
+        require(name.isNotBlank() && name.toByteArray(Charsets.UTF_8).size <= 220 && name.none { it.isISOControl() || it == '/' || it == '\\' }) { "지원하지 않는 파일명" }
+        require(!forbidden.containsMatchIn(name)) { "인증·보안 정보로 보이는 파일은 제외됩니다." }
+        require(name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) in supportedExtensions) { "지원되는 일반 문서·사진·영상·음악만 선택하세요." }
+        return name.replace(Regex("[<>:\"|?*]"), "_")
+    }
+}
+
+internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
+    private val resolver get() = getApplication<Application>().contentResolver
+    private val engine get() = ApplicationBackupEngine(getApplication<Application>())
+    var active by mutableStateOf(false); private set
+    var stage by mutableStateOf("대기"); private set
+    var status by mutableStateOf("사용자가 선택한 파일과 APK만 수집합니다."); private set
+    var files by mutableStateOf<List<SelectedBackupFile>>(emptyList()); private set
+    var inventory by mutableStateOf<AppInventory?>(null); private set
+    var selectedApps by mutableStateOf<Set<String>>(emptySet()); private set
+    var backupVerified by mutableStateOf(false); private set
+    var restoreSummary by mutableStateOf(""); private set
+    var restorePlan by mutableStateOf<RestorePlan?>(null); private set
+    init { val started = System.currentTimeMillis(); viewModelScope.launch(Dispatchers.IO) { getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.lastModified() < started && it.name.matches(Regex("relay-restore-[0-9a-f-]{36}")) }?.forEach { it.deleteRecursively() } } }
+    private var staging: File? = null
+    private var restoredEntries: List<PortableBackup.Entry> = emptyList()
+    val canExportFiles: Boolean get() = staging != null && restoredEntries.any { it.path.startsWith("files/") }
+
+    private fun work(label: String, operation: suspend () -> Unit) {
+        if (active) return
+        active = true
+        stage = label
+        viewModelScope.launch {
+            try { operation() }
+            catch (e: CancellationException) { stage = "취소"; throw e }
+            catch (e: Exception) { stage = "실패"; status = "작업 실패: " + e.javaClass.simpleName + (e.message?.take(160)?.let { ": $it" } ?: "") }
+            finally { active = false }
+        }
+    }
+
+    fun scan() = work("기기 분석") {
+        val found = withContext(Dispatchers.IO) { engine.scan() }
+        inventory = found
+        selectedApps = selectedApps.intersect(found.apps.map { it.packageName }.toSet())
+        stage = "대기"
+        status = "현재 사용자에서 조회 가능한 앱 ${found.apps.size}개. 앱 내부 데이터는 수집하지 않습니다."
+    }
+    fun chooseApp(id: String, checked: Boolean) {
+        if (!active) selectedApps = if (checked) selectedApps + id else selectedApps - id
+    }
+    fun chooseFiles(uris: List<Uri>) = work("파일 검사") {
+        val (chosen, skipped) = withContext(Dispatchers.IO) {
+            var excluded = 0
+            val list = uris.distinct().mapNotNull { uri ->
+                runCatching {
+                    require(uri.scheme == "content")
+                    val row = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        require(c.moveToFirst() && !c.isNull(0) && !c.isNull(1))
+                        val size = c.getLong(1)
+                        require(size >= 0)
+                        SelectedBackupFile(uri, BackupFileSelection.validate(c.getString(0)), size, resolver.getType(uri) ?: "application/octet-stream")
+                    } ?: throw IOException("파일 정보를 읽지 못했습니다.")
+                    row
+                }.getOrElse { excluded++; null }
+            }
+            list to excluded
+        }
+        files = chosen
+        stage = "대기"
+        status = "선택 파일 ${chosen.size}개 · 제외 $skipped개 (유형, 접근 또는 크기 제한)."
+    }
+    fun createBackup(uri: Uri, password: CharArray) {
+        if (active) { password.fill('\u0000'); return }
+        backupVerified = false
+        val cut = files.toList()
+        val packages = selectedApps.toSet()
+        val scanned = inventory
+        work("암호화·저장") {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    require(uri.scheme == "content")
+                    val device = DeviceEnvironmentScanner.scan(getApplication<Application>())
+                    val export = engine.prepare(packages)
+                    val meta = JSONObject().apply {
+                        put("format", 1); put("schema", 1); put("backupId", UUID.randomUUID().toString())
+                        put("sourceAppVersion", BuildConfig.VERSION_NAME)
+                        put("createdAt", java.time.Instant.now().toString())
+                        put("scope", "explicitly-selected-local-user")
+                        put("appPrivateData", "excluded")
+                        put("credentials", "excluded")
+                        put("files", JSONArray(cut.mapIndexed { index, f -> JSONObject().put("path", "files/$index-${f.name}").put("length", f.bytes).put("mime", f.mime) }))
+                    }
+                    fun json(path: String, value: String): PortableBackup.Source {
+                        val b = value.toByteArray(Charsets.UTF_8)
+                        return PortableBackup.Source(path, b.size.toLong()) { b.inputStream() }
+                    }
+                    val sources = mutableListOf(
+                        json("manifest.json", meta.toString()),
+                        json("environment.json", device.toJson().toString()),
+                        json("apps-index.json", export.indexJson().toString())
+                    )
+                    if (scanned != null) sources += json("local-inventory.json", scanned.toJson().toString())
+                    val prefs = getApplication<Application>().getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE)
+                    sources += json("relay-appearance.json", JSONObject().put("theme", prefs.getString("theme", "SYSTEM")).toString())
+                    cut.forEachIndexed { i, f ->
+                        sources += PortableBackup.Source("files/$i-${f.name}", f.bytes) {
+                            resolver.openInputStream(f.uri) ?: throw IOException("선택 파일 열기 실패")
+                        }
+                    }
+                    export.sources.forEach { f ->
+                        sources += PortableBackup.Source(f.path, f.length) { f.open() }
+                    }
+                    val total = sources.fold(0L) { n, f -> Math.addExact(n, f.length) }
+                    val saved = resolver.openOutputStream(uri, "w")?.use {
+                        PortableBackup.write(it, password, sources)
+                    } ?: throw IOException("선택 저장소를 열 수 없습니다.")
+                    val checked = resolver.openInputStream(uri)?.use {
+                        PortableBackup.verify(it, password, total)
+                    } ?: throw IOException("저장 후 다시 읽기 실패")
+                    check(saved == checked) { "저장 후 무결성 불일치" }
+                    "${checked.size}개 항목 · $total 바이트 검증, APK 제외 ${export.exclusions.size}건"
+                }
+                backupVerified = true
+                stage = "검증 완료"
+                status = result
+            } finally { password.fill('\u0000') }
+        }
+    }
+    fun verifyRestore(uri: Uri, password: CharArray) {
+        if (active) { password.fill('\u0000'); return }
+        restoreSummary = ""
+        restorePlan = null
+        work("복호화·무결성 검증") {
+            val next = withContext(Dispatchers.IO) {
+                val root = File(getApplication<Application>().cacheDir, "relay-restore-${UUID.randomUUID()}")
+                check(root.mkdir())
+                try {
+                    val capacity = (root.usableSpace - 32L*1024*1024).coerceAtLeast(0)
+                    val records = resolver.openInputStream(uri)?.use { PortableBackup.restore(it, password, root, capacity) }
+                        ?: throw IOException("백업 파일 열기 실패")
+                    require(records.any { it.path == "manifest.json" }) { "Relay 환경 매니페스트가 없습니다." }
+                    require(File(root, "manifest.json").length() in 1..8_000_000)
+                    val manifest = JSONObject(File(root, "manifest.json").readText())
+                    require(manifest.getInt("schema") == 1 && manifest.getInt("format") == 1)
+                    val appIndex = File(root, "apps-index.json")
+                    require(appIndex.isFile && appIndex.length() in 1..16_000_000)
+                    val array = JSONObject(appIndex.readText()).getJSONArray("apps")
+                    fun strings(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.getString(it) }.toSet()
+                    val pm = getApplication<Application>().packageManager
+                    val apps = (0 until array.length()).map { i ->
+                        val a = array.getJSONObject(i)
+                        val name = a.getString("packageName")
+                        val paths = strings(a.optJSONArray("apkPaths"))
+                        val apkRecords = records.filter { it.path.startsWith("apps/$name/") && it.path.endsWith(".apk") }
+                        val reported = strings(a.optJSONArray("signerSha256"))
+                        val base = apkRecords.firstOrNull { it.path == "apps/$name/base.apk" }
+                        val archive = base?.let { pm.getPackageArchiveInfo(File(root,it.path).absolutePath,
+                            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES) }
+                        val certs = archive?.signingInfo?.apkContentsSigners.orEmpty().map {
+                            MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b.toInt() and 255) }
+                        }.toSet()
+                        val complete = base != null && archive != null && archive.packageName == name && archive.longVersionCode == a.getLong("versionCode") &&
+                            reported.isNotEmpty() && reported == certs && paths == apkRecords.map { it.path }.toSet() &&
+                            apkRecords.size == a.getInt("apkCount") && a.optBoolean("apkComplete") && !a.isNull("nativeAbis")
+                        RestoreApp(name, a.getLong("versionCode"), a.getInt("minSdk"), strings(a.optJSONArray("nativeAbis")),
+                            certs, apkRecords.sumOf { it.length }, a.optBoolean("system") || name == getApplication<Application>().packageName, complete)
+                    }
+                    val installed = engine.scan().apps.associate { it.packageName to InstalledRestoreApp(it.versionCode, it.signerSha256) }
+                    val plan = RestorePlanner.plan(apps, RestoreTarget(android.os.Build.VERSION.SDK_INT,
+                        android.os.Build.SUPPORTED_ABIS.toSet(), installed), root.usableSpace,
+                        records.filter { it.path.startsWith("files/") }.sumOf { it.length })
+                    Triple(root, records, plan)
+                } catch (e: Exception) { root.deleteRecursively(); throw e }
+                finally { password.fill('\u0000') }
+            }
+            staging?.deleteRecursively()
+            staging = next.first
+            restoredEntries = next.second
+            restorePlan = next.third
+            val docs = restoredEntries.count { it.path.startsWith("files/") }
+            val apk = restoredEntries.count { it.path.startsWith("apps/") && it.path.endsWith(".apk") }
+            stage = "복원 계획 대기"
+            restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 $docs개, APK $apk개. 앱 재설치·데이터·설정 자동 적용은 아직 지원하지 않습니다."
+            status = "원본이나 대상 기기의 데이터를 변경하지 않았습니다."
+        }
+    }
+
+    fun exportRestoredFiles(tree: Uri) = work("사용자 파일 복원") {
+        val input = staging ?: throw IOException("검증된 백업이 없습니다.")
+        val expected = restoredEntries.filter { it.path.startsWith("files/") }
+        val (ok, failed) = withContext(Dispatchers.IO) {
+            require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
+            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            val dir = DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR,
+                "Relay-Restore-${UUID.randomUUID()}") ?: throw IOException("새 폴더 생성 실패")
+            var verified = 0
+            var failures = 0
+            for (entry in expected) {
+                try {
+                    val source = File(input, entry.path)
+                    val name = BackupFileSelection.validate(source.name)
+                    val out = DocumentsContract.createDocument(resolver, dir, "application/octet-stream", name)
+                        ?: throw IOException("파일 생성 실패")
+                    resolver.openOutputStream(out, "w")?.use { dest -> source.inputStream().use { it.copyTo(dest, 128 * 1024) } }
+                        ?: throw IOException("파일 저장 실패")
+                    val hash = MessageDigest.getInstance("SHA-256")
+                    var length = 0L
+                    resolver.openInputStream(out)?.use { stream ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = stream.read(buf); if (n < 0) break
+                            hash.update(buf, 0, n); length += n
+                        }
+                    } ?: throw IOException("복원 파일 읽기 실패")
+                    val actual = hash.digest().joinToString("") { "%02x".format(it) }
+                    check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length)
+                    verified++
+                } catch (_: Exception) { failures++ }
+            }
+            verified to failures
+        }
+        stage = if (failed == 0) "파일 복원 완료" else "부분 복원"
+        status = "체크섬 확인 $ok/${expected.size}개, 실패 $failed개. 기존 파일은 변경하지 않았습니다."
+    }
+    fun discard() {
+        if (active) return
+        staging?.deleteRecursively()
+        staging = null; restoredEntries = emptyList(); restoreSummary = ""; restorePlan = null
+    }
+    override fun onCleared() { staging?.deleteRecursively(); super.onCleared() }
+}
+
+@Composable internal fun BackupCenter(model: BackupCenterModel) {
+    var password by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val selectFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { model.chooseFiles(it) }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null && password.length >= 12) model.createBackup(uri, password.toCharArray())
+        password = ""
+    }
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && password.isNotEmpty()) model.verifyRestore(uri, password.toCharArray())
+        password = ""
+    }
+    val output = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) model.exportRestoredFiles(uri)
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(RelayDesign.pad),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("백업 및 마이그레이션", style = MaterialTheme.typography.titleLarge)
+        Text("현재 Relay-ADB가 설치된 기기 · 사용자 선택 파일 및 APK", style = MaterialTheme.typography.bodyMedium)
+        Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
+        RelayTag(model.stage, model.backupVerified)
+        Text(model.status, style = MaterialTheme.typography.bodySmall)
+        if (model.active) LinearProgressIndicator(Modifier.fillMaxWidth())
+        HorizontalDivider()
+        Text("1. 수집 대상", style = MaterialTheme.typography.titleMedium)
+        OutlinedButton({ selectFiles.launch(arrayOf("image/*","video/*","audio/*","application/*","text/*")) }, enabled = !model.active) { Text("파일 직접 선택") }
+        Text("파일 ${model.files.size}개 · ${model.files.sumOf { it.bytes }} B")
+        OutlinedButton(model::scan, enabled = !model.active) { Text("설치 앱 분석") }
+        model.inventory?.let { inv ->
+            Text("조회 앱 ${inv.apps.size}개 · 선택 ${model.selectedApps.size}개")
+            OutlinedTextField(query, { query = it }, label = { Text("앱 이름 / 패키지 검색") }, modifier = Modifier.fillMaxWidth())
+            inv.apps.filter { it.label.contains(query, true) || it.packageName.contains(query, true) }.take(30).forEach { app ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
+                    Checkbox(app.packageName in model.selectedApps, { model.chooseApp(app.packageName, it) }, enabled = !model.active && app.apkComplete && !app.system)
+                }
+            }
+            Text("검색 결과 앞 30개 표시. 시스템 APK는 호환성 위험으로 제외하며, 검색으로 추가 항목을 선택할 수 있습니다.", style = MaterialTheme.typography.bodySmall)
+        }
+        HorizontalDivider()
+        Text("2. 암호화 및 저장", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(password, { password = it }, label = { Text("복구 암호") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = !model.active, modifier = Modifier.fillMaxWidth())
+        Text("복구 암호를 잊으면 복원할 수 없습니다. Android 파일 선택기에서 지원되는 저장소(Google Drive 포함)로 보낼 수 있습니다. 직접 Drive API 연결은 별도 OAuth 설정이 필요합니다.")
+        Button({ confirm = true }, enabled = !model.active && password.length >= 12, modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
+        if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("백업 범위 확인") },
+            text = { Text("현재 기기, 파일 ${model.files.size}개, 사용자 앱 APK ${model.selectedApps.size}개 및 환경 정보, 조회한 앱 목록. 계정·인증 정보가 포함된 파일을 선택하지 않았는지 확인하세요. 선택한 저장소로 암호화하여 저장합니다.") },
+            confirmButton = { TextButton({ confirm = false; save.launch("Relay-${UUID.randomUUID()}.relayenv") }) { Text("저장 위치 선택") } },
+            dismissButton = { TextButton({ confirm = false }) { Text("취소") } })
+        HorizontalDivider()
+        Text("3. 복원", style = MaterialTheme.typography.titleMedium)
+        OutlinedButton({ open.launch(arrayOf("*/*")) }, enabled = !model.active && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("백업 열기 및 전체 검증") }
+        if (model.restoreSummary.isNotBlank()) Text(model.restoreSummary)
+        model.restorePlan?.let { plan ->
+            Text("호환성 검사 · 필요 ${plan.requiredBytes} B / 여유 ${plan.availableBytes} B")
+            plan.items.forEach { decision ->
+                Text("${decision.app.packageName}: ${decision.status} · ${decision.reason}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (model.canExportFiles) {
+            Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
+            OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }
+        }
+    }
+}
