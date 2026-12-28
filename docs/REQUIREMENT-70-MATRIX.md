@@ -1,9 +1,9 @@
 # Requirement 70 traceability — preview candidate
 | Requirement | Implemented entry point | Status / remaining limitation |
 |---|---|---|
-| 70.1–3 | Backup Center, native inventory, SAF, ADB unchanged | Partial; direct ADB Sync, Enterprise/Knox/Shizuku and native host exports not integrated |
+| 70.1–3 | Backup Center, native inventory, SAF, ADB unchanged | Partial; explicit shared-file ADB Sync added; Enterprise/Knox/Shizuku and native host exports not integrated |
 | 70.4 | DeviceEnvironmentScanner | Current-user, public API metadata only |
-| 70.5 | SAF file picker, explicit allowlist, sizes and content SHA | Selected media/documents only; directory recursion, mtimes/OBB/empty directories missing |
+| 70.5 | SAF file picker, explicit allowlist, sizes and content SHA | Selected local or trusted ADB media/documents only; directory recursion, mtimes/OBB/empty directories missing |
 | 70.6 | ApplicationBackupEngine / native Android package inventory | Base + readable splits, localized labels, icons, version, public signer; other users and remote ADB unavailable |
 | 70.7 | Explicit exclusions, restore guidance | Private app data/credentials excluded; official per-app export not integrated |
 | 70.8–9 | DrivePickerConsent, DriveStorageProvider, DriveTransferCenter | Scoped consent + selected folder + upload/download + quota; live OAuth registration/test required. Flat opaque backup artifacts, not complete hierarchy |

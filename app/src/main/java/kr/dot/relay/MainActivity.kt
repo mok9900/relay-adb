@@ -112,7 +112,7 @@ private enum class Screen(val label: String) {
                         Screen.Logs -> LogsScreen(model)
                         Screen.Updates -> UpdateCenter(expert = model.expert) { drive.active || backup.active || backup.installPending || model.busy || model.scanning || model.terminalOpen || model.device != null }
                         Screen.Settings -> SettingsScreen(model, theme, onTheme)
-                        Screen.Backup -> BackupCenter(backup, drive)
+                        Screen.Backup -> BackupCenter(backup, drive, model)
                     }
                 }
             }

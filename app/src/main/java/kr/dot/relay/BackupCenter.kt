@@ -32,11 +32,11 @@ internal data class SelectedBackupFile(val uri: Uri, val name: String, val bytes
 
 internal object BackupFileSelection {
     private val supportedExtensions = setOf("jpg","jpeg","png","webp","gif","heic","heif","dng","mp4","mov","mkv","webm",
-        "mp3","wav","m4a","aac","flac","ogg","pdf","txt","csv","docx","xlsx","pptx","odt","ods","odp")
-    private val forbidden = Regex("(?i)(password|passwd|cookie|token|credential|secret|keystore|private.?key|session|auth)")
+        "bmp","tiff","m4v","avi","3gp","mp3","wav","m4a","aac","flac","ogg","opus","amr","pdf","txt","csv","doc","docx","xls","xlsx","ppt","pptx","odt","ods","odp")
+    private val forbidden = Regex("(?i)(password|passwd|cookie|token|credential|secret|keystore|private.?key|session|auth|암호|비밀번호|인증|토큰|쿠키|보안키|복구키)")
     fun validate(name: String): String {
-        require(name.isNotBlank() && name.toByteArray(Charsets.UTF_8).size <= 220 && name.none { it.isISOControl() || it == '/' || it == '\\' }) { "지원하지 않는 파일명" }
-        require(!forbidden.containsMatchIn(name)) { "인증·보안 정보로 보이는 파일은 제외됩니다." }
+        require(name.isNotBlank() && !name.startsWith(".") && name.toByteArray(Charsets.UTF_8).size <= 220 && name.none { it.isISOControl() || it == '/' || it == '\\' }) { "지원하지 않는 파일명" }
+        require(!forbidden.containsMatchIn(java.text.Normalizer.normalize(name,java.text.Normalizer.Form.NFKC))) { "인증·보안 정보로 보이는 파일은 제외됩니다." }
         require(name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) in supportedExtensions) { "지원되는 일반 문서·사진·영상·음악만 선택하세요." }
         return name.replace(Regex("[<>:\"|?*]"), "_")
     }
@@ -194,12 +194,12 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     } ?: throw IOException("저장 후 다시 읽기 실패")
                     check(saved == checked) { "저장 후 무결성 불일치" }
                     journal.update(id,if(export.apps.size==packages.size) BackupJobState.COMPLETED else BackupJobState.PARTIALLY_COMPLETED,total)
-                    "${checked.size}개 항목 · $total 바이트 검증, APK 및 제외 정보 ${export.exclusions.size}건"
+                    "${checked.size}개 항목 · $total 바이트 검증, APK 및 제외 정보 ${export.exclusions.size}건" to (export.apps.size!=packages.size)
                     } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
                 }
                 backupVerified = true
-                stage = "검증 완료"
-                status = result
+                stage = if(result.second) "부분 완료 · 패키지 검증됨" else "검증 완료"
+                status = result.first
             } finally { password.fill('\u0000') }
         }
     }
@@ -307,7 +307,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() { staging?.deleteRecursively(); super.onCleared() }
 }
 
-@Composable internal fun BackupCenter(model: BackupCenterModel, drive: DriveTransferModel) {
+@Composable internal fun BackupCenter(model: BackupCenterModel, drive: DriveTransferModel, relay: RelayModel) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -380,6 +380,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
             OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }
         }
+        RemoteBackupPanel(relay, model.active || drive.active || model.installPending)
         HorizontalDivider()
         OutlinedButton({ showDrive = !showDrive }, modifier = Modifier.fillMaxWidth()) { Text(if (showDrive) "Drive 전송 닫기" else "Google Drive 직접 전송") }
         if (showDrive) DriveTransferPanel(drive) {
@@ -400,4 +401,31 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         }
     }
     image?.let { Image(it.asImageBitmap(),contentDescription=null,modifier=Modifier.size(40.dp)) }
+}
+
+@Composable internal fun RemoteBackupPanel(model: RelayModel, blocked: Boolean) {
+    var path by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf(false) }
+    val d = model.device
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null && pass.length >= 12 && !blocked) model.exportSharedBackup(path,uri,pass.toCharArray())
+        pass=""
+    }
+    HorizontalDivider()
+    Text("ADB 연결 기기의 공유 파일", style=MaterialTheme.typography.titleMedium)
+    if (d == null || model.needsTrust) {
+        Text("먼저 무선 ADB에 연결하고 대상 기기를 확인하세요.")
+        return
+    }
+    Text("${d.model} · Android 사용자 ${d.user}")
+    if(model.remoteBackupActive) TextButton(model::cancelSharedBackup) { Text("ADB 파일 읽기 중단") }
+    Text("공유 경로의 명시한 파일 하나를 ADB Sync로 읽고 직접 암호화합니다. 앱 비공개 데이터, 숨김 폴더, 보안 정보 및 전체 디렉터리 수집은 지원하지 않습니다.")
+    OutlinedTextField(path,{path=it},label={Text("실제 파일 절대 경로")},placeholder={Text("/storage/emulated/${d.user}/Download/example.pdf")},modifier=Modifier.fillMaxWidth(),enabled=!model.busy&&!blocked)
+    OutlinedTextField(pass,{pass=it},label={Text("복구 암호")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth(),enabled=!model.busy&&!blocked,singleLine=true)
+    Button({confirm=true},enabled=!model.busy&&!model.terminalOpen&&!blocked&&pass.length>=12&&runCatching{kr.dot.relay.backup.SharedFilePathPolicy.requireAllowed(path,d.user)}.isSuccess) {Text("ADB 파일 백업")}
+    if(confirm) AlertDialog(onDismissRequest={confirm=false},title={Text("대상 및 데이터 범위 확인")},
+        text={Text("${d.model} · 사용자 ${d.user}\n$path\n이 파일과 비식별 환경/앱 목록 메타데이터만 암호화하여 선택 위치에 저장합니다. 인증 정보가 포함된 파일은 제외하세요.")},
+        confirmButton={TextButton({confirm=false;save.launch("Relay-ADB-${UUID.randomUUID()}.relayenv")}){Text("저장 위치 선택")}},
+        dismissButton={TextButton({confirm=false}){Text("취소")}})
 }
