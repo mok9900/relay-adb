@@ -130,7 +130,10 @@ internal object SafTreeWalker {
                 if (!SafTreePolicy.validPath(path) || path.length > MAX_PATH_CHARS - pathChars) {
                     skip(parentPath, "Portable path limit exceeded"); continue
                 }
-                if (row.id.isBlank() || !runCatching { access.isChild(parent.id, row.id) }.getOrDefault(false)) {
+                val confirmed = if(row.id.isBlank()) false else try { access.isChild(parent.id,row.id) }
+                catch(e:java.util.concurrent.CancellationException){ throw e } catch(_:Exception){ false }
+                if (cancelled()) throw java.util.concurrent.CancellationException("Tree scan cancelled")
+                if (!confirmed) {
                     skip(parentPath, "Provider did not confirm child of selected tree"); continue
                 }
                 if (!seenIds.add(row.id)) { skip(parentPath, "Repeated document ID or cycle"); continue }
@@ -152,6 +155,7 @@ internal object SafTreeWalker {
 /** Native adapter, invoked only after an explicit OpenDocumentTree result and user consent. */
 class SafTreeScanner(private val context: Context) {
     fun scan(treeUri: Uri, archivePrefix: String = "files/tree", cancelled: () -> Boolean = { false }): SafTreeScan {
+        if(cancelled()) throw java.util.concurrent.CancellationException("Tree scan cancelled")
         require(treeUri.scheme == "content" && DocumentsContract.isTreeUri(treeUri) &&
             treeUri.pathSegments.size == 2 && treeUri.pathSegments.first() == "tree") { "Expected selected tree URI" }
         require(context.checkUriPermission(treeUri, Process.myPid(), Process.myUid(),
