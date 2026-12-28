@@ -47,7 +47,8 @@ class ScheduledBackupAndroidTest {
     // though ordinary physical taps work. Only tap the verified fixture title inside
     // the current DocumentsUI item_root; never use the preview icon or a fixed point.
     private fun tapFixtureTitle(label:String,candidate:AccessibilityNodeInfo):Boolean {
-        if(label !in setOf(ScheduledFixtureProvider.FIXTURE,"QA Source","QA Destination"))return false
+        if(label !in setOf(ScheduledFixtureProvider.FIXTURE,"QA Source","QA Destination","Download") &&
+            !label.matches(Regex("RelayScheduleFixture-[0-9a-f-]{36}")))return false
         if(candidate.text?.toString()!=label || candidate.viewIdResourceName?.endsWith(":id/title")!=true ||
             candidate.className?.toString()!="android.widget.TextView" ||
             !candidate.isVisibleToUser || !candidate.isEnabled)return false
@@ -86,20 +87,49 @@ class ScheduledBackupAndroidTest {
     }
     private fun click(label:String,timeout:Long=10_000):Boolean = waitFor(timeout){clickNow(label)}
 
-    private fun pick(tree:Boolean):ScheduledFixturePicker.Pick {
+    private fun focusAndOpenFixture():Boolean {
+        fun exactFocused():Boolean{
+            val root=automation.rootInActiveWindow ?:return false
+            val pkg=root.packageName?.toString()
+            if(pkg!="com.android.documentsui" && pkg!="com.google.android.documentsui")return false
+            val f=root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?:return false
+            if(!f.isVisibleToUser||!f.isEnabled||f.packageName?.toString()!=pkg)return false
+            if(f.text?.toString()==ScheduledFixtureProvider.FIXTURE && f.viewIdResourceName?.endsWith(":id/title")==true)return true
+            return f.viewIdResourceName==pkg+":id/item_root" &&
+                f.findAccessibilityNodeInfosByText(ScheduledFixtureProvider.FIXTURE).any{
+                    it.text?.toString()==ScheduledFixtureProvider.FIXTURE && it.viewIdResourceName?.endsWith(":id/title")==true
+                }
+        }
+        // Use ordinary focus movement only. Never activate a toolbar/preview or a different file.
+        repeat(12){
+            if(exactFocused()){
+                shell("input keyevent KEYCODE_ENTER")
+                return true
+            }
+            if(automation.rootInActiveWindow?.packageName?.toString() !in setOf("com.android.documentsui","com.google.android.documentsui")
+                ||pickerNode(ScheduledFixtureProvider.FIXTURE)==null)return false
+            shell("input keyevent KEYCODE_TAB")
+            Thread.sleep(180)
+        }
+        return false
+    }
+    private fun pick(tree:Boolean,fixtureName:String):ScheduledFixturePicker.Pick {
         ScheduledFixturePicker.result=null;ScheduledFixturePicker.finished=false;ScheduledFixturePicker.error=null
         instrumentation.runOnMainSync {
-            ctx.startActivity(Intent(ctx,ScheduledFixturePicker::class.java).putExtra("tree",tree).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ctx.startActivity(Intent(ctx,ScheduledFixturePicker::class.java).putExtra("tree",tree).putExtra("fixtureName",fixtureName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         fun atDestination()=pickerNode("QA Destination")!=null && pickerNode("QA Source")==null && pickerNode("Use this folder")!=null
         fun ready()=if(tree) atDestination() else pickerNode(ScheduledFixtureProvider.FIXTURE)!=null
         fun folderVisible()=pickerNode(if(tree)"QA Destination" else "QA Source")!=null
         if(!waitFor{ready()||folderVisible()}){
-            // Initial URI may fall back to roots; open only the explicitly named synthetic provider.
-            if(pickerNode(ScheduledFixtureProvider.TITLE)==null){
-                check(click("Show roots",3_000)||click("Open navigation drawer",3_000)){"DocumentsUI roots menu missing: "+pickerEvidence()}
-            }
-            check(click(ScheduledFixtureProvider.TITLE)){"Synthetic provider missing: "+pickerEvidence()}
+            // Built-in primary ExternalStorageProvider handles the exact initial URI.
+            // If Android ignores it, navigate the known synthetic folder from the real storage root.
+            check(click("Show roots",3_000)||click("Open navigation drawer",3_000)){"DocumentsUI roots menu missing: "+pickerEvidence()}
+            val rootLabel=listOf("Internal shared storage",android.os.Build.MODEL).firstOrNull{pickerNode(it)!=null}
+                ?:error("Primary storage root unavailable: "+pickerEvidence())
+            check(click(rootLabel)){"Primary storage root not opened: "+pickerEvidence()}
+            check(click("Download")){"Download folder missing: "+pickerEvidence()}
+            check(click(fixtureName)){"Exact fresh fixture folder missing: "+pickerEvidence()}
         }
         // DocumentsUI updates the file list asynchronously. Wait for either the final fixture
         // or the directory row; do not insist on a directory click if it already opened it.
@@ -121,12 +151,12 @@ class ScheduledBackupAndroidTest {
                 check(waitFor{pickerNode("Grid view")!=null && pickerNode(ScheduledFixtureProvider.FIXTURE)!=null}){"List layout not confirmed: "+pickerEvidence()}
             }
             check(pickerNode("Grid view")!=null){"DocumentsUI list layout unavailable: "+pickerEvidence()}
-            check(waitFor{matching(ScheduledFixtureProvider.FIXTURE).any{tapFixtureTitle(ScheduledFixtureProvider.FIXTURE,it)}}){"Synthetic list row could not be tapped: "+pickerEvidence()}
+            check(click(ScheduledFixtureProvider.FIXTURE)){"Synthetic list row could not be tapped: "+pickerEvidence()}
             // Some DocumentsUI releases present a final Open control when one document is selected.
             // Accept only that verified system control, never a preview action.
-            if(!waitFor(5_000){ScheduledFixturePicker.finished} && pickerNode("Open")!=null &&
-                pickerNode(ScheduledFixtureProvider.FIXTURE)!=null){
-                check(click("Open")){"System Open control failed: "+pickerEvidence()}
+            if(!waitFor(5_000){ScheduledFixturePicker.finished} && pickerNode(ScheduledFixtureProvider.FIXTURE)!=null){
+                if(pickerNode("Open")!=null)check(click("Open")){"System Open control failed: "+pickerEvidence()}
+                else focusAndOpenFixture()
             }
         }
         check(waitFor{ScheduledFixturePicker.finished}){"Picker did not return: "+pickerEvidence()}
@@ -137,25 +167,31 @@ class ScheduledBackupAndroidTest {
         assumeTrue("Explicit disposable emulator fixture only",InstrumentationRegistry.getArguments().getString("relayScheduleFixture")=="1")
         assumeTrue("QEMU emulator required",shell("getprop ro.kernel.qemu").trim()=="1")
         val resolver=ctx.contentResolver
-        val authority=ctx.packageName+".qa.documents"
+        val authority=ScheduledFixturePicker.EXTERNAL_AUTHORITY
         val initialStatus=ScheduledBackup.isEnabled(ctx)
         assertFalse("Do not modify an existing schedule",initialStatus)
+        // Provision only new synthetic bytes, as the shell of the disposable emulator.
+        // No grantUriPermission, app-op, all-files access, or existing user files involved.
+        val fixtureName="RelayScheduleFixture-"+java.util.UUID.randomUUID()
+        val base="/sdcard/Download/"+fixtureName
+        val creation=shell("test ! -e '$base' && mkdir -p '$base/QA Source' '$base/QA Destination' && printf '%s\\n' 'Relay scheduled synthetic fixture' > '$base/QA Source/relay-fixture.txt' && echo RELAY_FIXTURE_CREATED")
+        assertTrue("Synthetic fixture creation failed: "+creation,creation.contains("RELAY_FIXTURE_CREATED"))
         val password="scheduled-synthetic-fixture-only".toCharArray()
         var source:android.net.Uri?=null
         var tree:android.net.Uri?=null
         val stage=File(ctx.cacheDir,"scheduled-restore-"+java.util.UUID.randomUUID()).apply{check(mkdir())}
         var enabled=false
         try{
-            val sourceResult=pick(false)
+            val sourceResult=pick(false,fixtureName)
             val sourceUri=sourceResult.uri
             assertEquals(authority,sourceUri.authority)
-            assertEquals("source/"+ScheduledFixtureProvider.FIXTURE,DocumentsContract.getDocumentId(sourceUri))
+            assertEquals(ScheduledFixturePicker.folderId(fixtureName,false)+"/"+ScheduledFixtureProvider.FIXTURE,DocumentsContract.getDocumentId(sourceUri))
             assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION,sourceResult.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
             assertTrue(resolver.persistedUriPermissions.any{it.uri==sourceUri&&it.isReadPermission});source=sourceUri
-            val treeResult=pick(true)
+            val treeResult=pick(true,fixtureName)
             val treeUri=treeResult.uri
             assertEquals(authority,treeUri.authority)
-            assertEquals(ScheduledFixtureProvider.DESTINATION,DocumentsContract.getTreeDocumentId(treeUri))
+            assertEquals(ScheduledFixturePicker.folderId(fixtureName,true),DocumentsContract.getTreeDocumentId(treeUri))
             val grant=Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             assertEquals(grant,treeResult.flags and grant)
             assertTrue(resolver.persistedUriPermissions.any{it.uri==treeUri&&it.isReadPermission&&it.isWritePermission});tree=treeUri
@@ -181,7 +217,7 @@ class ScheduledBackupAndroidTest {
             val newOutputs=(outputs().toSet()-before)
             assertEquals(1,newOutputs.size)
             val outputId=newOutputs.single()
-            assertTrue(outputId.endsWith(".relaybackup"))
+            assertTrue(outputId.startsWith(ScheduledFixturePicker.folderId(fixtureName,true)+"/")&&outputId.endsWith(".relaybackup"))
             val saved=DocumentsContract.buildDocumentUriUsingTree(treeUri,outputId)
             val entries=resolver.openInputStream(saved)!!.use{PortableBackup.restore(it,password,stage,16*1024*1024)}
             assertTrue(entries.any{it.path=="manifest.json"})

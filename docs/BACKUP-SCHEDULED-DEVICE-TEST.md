@@ -1,8 +1,10 @@
-# Scheduled backup real Android test (debug builds only)
+# Scheduled backup real Android test (QA fixtures only)
 
-A debug-only DocumentsProvider exposes exactly one synthetic text file and an isolated output directory. It is registered under the application ID's qa.documents authority and protected by the system MANAGE_DOCUMENTS permission; release builds do not include it. The test starts the actual system SAF picker and selects only named fixture entries from the DocumentsUI package. It checks returned source and tree IDs and actually persists the granted permissions. No test manually grants storage access, reads user files, or bypasses SAF.
+The actual instrumentation test uses Android's built-in ExternalStorageProvider (`com.android.externalstorage.documents`), not the custom QA provider. On a disposable QEMU emulator only, it creates a new random `/sdcard/Download/RelayScheduleFixture-<uuid>/QA Source/relay-fixture.txt` with fixed synthetic text and a separate empty `QA Destination` subfolder. Existing paths are never reused. Shell is used only to create new synthetic bytes, ordinary UI input and force the scheduled job's due-time. No shell grant, app-op or storage permission bypass is used.
 
-Run only on disposable English-language Android emulator with fresh app data:
+The test launches genuine `ACTION_OPEN_DOCUMENT` and `ACTION_OPEN_DOCUMENT_TREE` with the exact initial folder URI. It selects only the known fixture and destination through DocumentsUI, validates exact external-storage document/tree IDs and persists the real returned grants while the receiving Activity is alive. List-view taps are label-bound; keyboard fallback activates only a verified focused fixture row. The Download root itself is never selected as a writable tree. If Android/provider refuses the actual selection, the test fails with screen evidence.
+
+Run only on disposable English-language Android emulator with fresh app data and QA build:
 
 ```sh
 adb -s emulator-5562 shell am instrument -w \
@@ -10,8 +12,6 @@ adb -s emulator-5562 shell am instrument -w \
   -e relayScheduleFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Without the explicit fixture argument and QEMU emulator marker it is skipped. The test calls ScheduledBackup.enable for the fixture with daily cadence and charging/Wi-Fi restrictions disabled. For deterministic runtime only, the official shell jobscheduler run -f command forces the due-time of that single job on the disposable emulator. It does not acquire storage privileges or verify the timing/constraints of a naturally due job. The test waits for the real JobService to write, reopen, authenticate, rename and verify the final encrypted document, restores it through the granted tree, asserts the actual selected bytes and unchanged original, then disables the job and checks that the published file remains. It releases only the test-created URI grants.
+Without explicit flag and QEMU marker the test is skipped. It enables daily backup with charging and Wi-Fi policies disabled, forces only the due-time of that job using Android JobScheduler, waits VERIFIED, validates the exact output folder and decrypts the actual selected file, checks original bytes unchanged, disables schedule and verifies output retained. Only temporary private restore data and actual test-created URI grants are cleaned up; the synthetic fixture stays until disposable emulator teardown. No production manifest or release behavior changes.
 
-The fixture provider's source is synthetic, locally generated, and read-only. No production manifests, CI workflows, user accounts, Drive or installed app data are changed. Actual scheduled execution requires running the instrumentation test; if system picker UI changes or cannot grant the exact source and destination, the test fails rather than faking success. Real Google Drive provider, boot persistence, natural periodic timing, battery/network constraint enforcement and process death behavior remain independent checks.
-
-Build the fixture variant only with `-PrelayQaFixtures=true`; the preview and release APK exclude the fixture provider and picker. The Android test selects the real `files/` archive prefix.
+Prior runs verified actual visibility of the custom synthetic provider file but did not obtain a picker result in grid or list modes. This alternate real storage provider attempts to remove that fixture-specific blocker. Success is not established until actual instrumentation passes. Real Google Drive provider, natural periodic timing, network/charging conditions, reboot and process-death behavior remain independent tests.

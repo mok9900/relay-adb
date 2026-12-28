@@ -140,13 +140,20 @@ class ScheduledFixturePicker:Activity() {
         @Volatile var result:Pick?=null
         @Volatile var finished=false
         @Volatile var error:String?=null
+        const val EXTERNAL_AUTHORITY="com.android.externalstorage.documents"
+        fun rootId(name:String):String {
+            require(name.matches(Regex("RelayScheduleFixture-[0-9a-f-]{36}")))
+            java.util.UUID.fromString(name.removePrefix("RelayScheduleFixture-"))
+            return "primary:Download/"+name
+        }
+        fun folderId(name:String,tree:Boolean)=rootId(name)+(if(tree) "/QA Destination" else "/QA Source")
     }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
         if(savedInstanceState!=null)return
         val tree=intent.getBooleanExtra("tree",false)
-        val initial=DocumentsContract.buildDocumentUri(packageName+".qa.documents",
-            if(tree) ScheduledFixtureProvider.DESTINATION else ScheduledFixtureProvider.SOURCE)
+        val fixtureName=requireNotNull(intent.getStringExtra("fixtureName"))
+        val initial=DocumentsContract.buildDocumentUri(EXTERNAL_AUTHORITY,folderId(fixtureName,tree))
         val picker=Intent(if(tree)Intent.ACTION_OPEN_DOCUMENT_TREE else Intent.ACTION_OPEN_DOCUMENT).apply{
             if(!tree){type="text/plain";addCategory(Intent.CATEGORY_OPENABLE)}
             putExtra(DocumentsContract.EXTRA_INITIAL_URI,initial)
@@ -163,9 +170,10 @@ class ScheduledFixturePicker:Activity() {
                 if(resultCode==RESULT_OK && data?.data!=null){
                     val uri=requireNotNull(data.data)
                     val tree=intent.getBooleanExtra("tree",false)
-                    require(uri.authority==packageName+".qa.documents")
-                    require(if(tree)DocumentsContract.getTreeDocumentId(uri)==ScheduledFixtureProvider.DESTINATION
-                        else DocumentsContract.getDocumentId(uri)=="source/"+ScheduledFixtureProvider.FIXTURE)
+                    val fixtureName=requireNotNull(intent.getStringExtra("fixtureName"))
+                    require(uri.authority==EXTERNAL_AUTHORITY)
+                    require(if(tree)DocumentsContract.getTreeDocumentId(uri)==folderId(fixtureName,true)
+                        else DocumentsContract.getDocumentId(uri)==folderId(fixtureName,false)+"/"+ScheduledFixtureProvider.FIXTURE)
                     val requested=Intent.FLAG_GRANT_READ_URI_PERMISSION or
                         (if(tree)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
                     require((data.flags and requested)==requested)

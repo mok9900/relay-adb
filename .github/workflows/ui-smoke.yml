@@ -208,15 +208,30 @@ jobs:
             name="$(jq -er '.snapshotName | select(test("^relay-[A-Za-z0-9_-]{1,80}$"))' ui-evidence/snapshot-save.json)"
             # Only this disposable AVD; verify real snapshot load reverts a newly-created synthetic marker.
             marker=/sdcard/Download/RelaySnapshotAfterMarker.txt
+            internal=/data/local/tmp/relay-snapshot-after-marker.txt
             retained=/sdcard/Download/RelayRestore-ci-synthetic/0-fixture.txt
             before="$(adb -s emulator-5562 shell sha256sum "$retained" | cut -d' ' -f1)"
-            if test "${#before}" = 64 && adb -s emulator-5562 shell "test ! -e '$marker' && printf relay-after-snapshot > '$marker'" && adb -s emulator-5562 shell test -f "$marker"; then
-              if timeout 180 adb -s emulator-5562 emu avd snapshot load "$name" > ui-evidence/snapshot-load.txt 2>&1 && grep -Fxq OK ui-evidence/snapshot-load.txt &&
-                 timeout 180 adb -s emulator-5562 wait-for-device &&
-                 adb -s emulator-5562 shell test ! -e "$marker" &&
-                 test "$before" = "$(adb -s emulator-5562 shell sha256sum "$retained" | cut -d' ' -f1)"; then
-                printf '%s\n' 'PASS: actual named snapshot restored synthetic file state and removed only post-save fixture marker' > ui-evidence/snapshot-load-result.txt
-              else echo "Snapshot load/read-back not verified" > ui-evidence/snapshot-load-result.txt; fi
+            if test "${#before}" = 64 && adb -s emulator-5562 shell "test ! -e '$marker' && test ! -e '$internal' && printf relay-after-snapshot > '$marker' && printf fixture > '$internal'" &&
+               adb -s emulator-5562 shell test -f "$marker" && adb -s emulator-5562 shell test -f "$internal"; then
+              if timeout 180 adb -s emulator-5562 emu avd snapshot load "$name" > ui-evidence/snapshot-load.txt 2>&1 && grep -Eq '^OK[[:space:]]*$' ui-evidence/snapshot-load.txt; then
+                # Wait for observable post-restore state, not merely ADB transport readiness.
+                recovered=0
+                end=$((SECONDS+60))
+                while (( SECONDS<end )); do
+                  boot="$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+                  after="$(adb -s emulator-5562 shell sha256sum "$retained" 2>/dev/null | cut -d' ' -f1 || true)"
+                  if test "$boot" = 1 && test "$before" = "$after" &&
+                     adb -s emulator-5562 shell test ! -e "$marker" && adb -s emulator-5562 shell test ! -e "$internal"; then recovered=1;break;fi
+                  sleep 2
+                done
+                for file in "$marker" "$internal"; do
+                  if adb -s emulator-5562 shell test -e "$file"; then printf '%s present\n' "$file"; else printf '%s absent_or_unreachable\n' "$file"; fi
+                done | tee ui-evidence/snapshot-load-observations.txt
+                printf 'before=%s after=%s boot=%s\n' "$before" "$after" "$boot" | tee -a ui-evidence/snapshot-load-observations.txt
+                if test "$recovered" = 1; then
+                  printf '%s\n' 'PASS: actual named snapshot restored synthetic file state and removed both post-save fixture markers' > ui-evidence/snapshot-load-result.txt
+                else echo "Snapshot load returned OK but actual state read-back did not verify" > ui-evidence/snapshot-load-result.txt;fi
+              else echo "Snapshot console load not confirmed" > ui-evidence/snapshot-load-result.txt;fi
             else echo "Snapshot marker setup not verified" > ui-evidence/snapshot-load-result.txt; fi
           fi
       - name: Summarize local synthetic snapshot results
