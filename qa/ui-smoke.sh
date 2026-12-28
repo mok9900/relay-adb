@@ -40,6 +40,10 @@ a exec-out screencap -p > "$out/phone-light-apps-disconnected.png"
 ui "연결" tap
 ui "Relay ADB / 연결"
 a exec-out screencap -p > "$out/phone-light-connection.png"
+ui "더보기" tap
+ui "백업" tap
+ui "백업 및 마이그레이션"
+a exec-out screencap -p > "$out/phone-light-backup.png"
 a shell cmd uimode night yes
 launch
 ui "기기 개요"

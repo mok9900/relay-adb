@@ -45,6 +45,7 @@ class BackupDeviceTest {
             assertEquals(originalHash,DriveProtocol.sha256(sourceFile))
             assertTrue(RestoreVerification.verify(staging,written.map { RestoreFileExpectation(it.path,it.length,it.sha256) }).all { it.verified })
             assertTrue(runCatching { packageFile.inputStream().use { PortableBackup.verify(it,"wrong-fixture-password".toCharArray(),max) } }.isFailure)
+            if (InstrumentationRegistry.getArguments().getString("relayExportFixture")=="1") publishSyntheticFixture(context,packageFile)
         } finally { staging.deleteRecursively(); sourceFile.delete(); password.fill('\u0000') }
     }
 
@@ -115,5 +116,26 @@ class BackupDeviceTest {
             assertNull(vault.load())
             assertTrue(file.isFile)
         }finally{vault.clear();stage.deleteRecursively();pass.fill('\u0000')}
+    }
+
+    private fun publishSyntheticFixture(context:android.content.Context, file:File) {
+        // Explicit CI argument only. Publish solely an encrypted synthetic test archive; never user data.
+        val resolver=context.contentResolver
+        val values=android.content.ContentValues().apply{
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"relay-fixture-${java.util.UUID.randomUUID()}.relayenv")
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/RelayTestFixtures/")
+            put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+        }
+        val uri=requireNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values))
+        try{
+            resolver.openOutputStream(uri,"w")!!.use{out->file.inputStream().use{it.copyTo(out,128*1024)}}
+            val hash=java.security.MessageDigest.getInstance("SHA-256")
+            resolver.openInputStream(uri)!!.use{input->
+                val buf=ByteArray(128*1024);while(true){val n=input.read(buf);if(n<0)break;hash.update(buf,0,n)}
+            }
+            assertEquals(DriveProtocol.sha256(file),hash.digest().joinToString(""){"%02x".format(it.toInt() and 255)})
+            assertEquals(1,resolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null))
+        }catch(e:Exception){runCatching{resolver.delete(uri,null,null)};throw e}
     }
 }
