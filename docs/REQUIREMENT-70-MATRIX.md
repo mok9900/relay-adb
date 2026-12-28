@@ -8,7 +8,7 @@
 | 70.7 | Explicit exclusions, restore guidance | Private app data/credentials excluded; official per-app export not integrated |
 | 70.8–9 | DrivePickerConsent, DriveStorageProvider, DriveTransferCenter | Scoped consent + selected folder + upload/download + quota; live OAuth registration/test required. Flat opaque backup artifacts, not complete hierarchy |
 | 70.10–12 | PortableBackup, authenticated read-back | AES-GCM bounded frames, PBKDF2 and per-entry SHA; no compression; direct REST transfer stages encrypted file locally |
-| 70.13 | IncrementalIndex | Actual delta/chain logic and tests; incremental archive creation/restore UI not wired |
+| 70.13 | IncrementalIndex | Explicit selected file set incremental archive/chain UI; encrypted deltas, chain verification; APK/settings delta and cross-process resume not integrated |
 | 70.14–15 | RestorePlanner; PC companion scanner | API/ABI/signer/splits checks and capacity; no vendor guarantee |
 | 70.16 | BackupCenter file restore, BackupPackageInstaller | Explicit user-approved new folder/file hash verification, compatible APK install requests; real install result not yet tested; settings/app data not restored |
 | 70.17–18 | companion/relay_env.py | Read-only host scan, no full host restoration or snapshots |

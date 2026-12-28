@@ -118,7 +118,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
                     } ?: throw IOException("읽기 실패")
                     DriveEncryptedArtifact.verify(f) { file ->
                         val entries = file.inputStream().use { PortableBackup.verify(it,password,file.length()) }
-                        require(entries.any { it.path == "manifest.json" })
+                        require(entries.any { it.path == "manifest.json" || it.path == "relay-incremental/index.bin" })
                     }
                 } catch (e: Exception) { f.delete(); throw e }
                 finally { password.fill('\u0000') }

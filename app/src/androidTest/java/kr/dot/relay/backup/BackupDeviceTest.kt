@@ -44,4 +44,52 @@ class BackupDeviceTest {
             assertTrue(runCatching { packageFile.inputStream().use { PortableBackup.verify(it,"wrong-fixture-password".toCharArray(),max) } }.isFailure)
         } finally { staging.deleteRecursively(); password.fill('\u0000') }
     }
+
+    @Test fun incrementalChainOnAndroid() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val dir=File(context.cacheDir,"delta-fixture")
+        dir.deleteRecursively();check(dir.mkdir())
+        val scratch=File(dir,"scratch").apply{check(mkdir())};val out=File(dir,"out").apply{check(mkdir())}
+        val first=File(dir,"first.relaybackup");val second=File(dir,"second.relaybackup")
+        val password="synthetic-fixture-only".toCharArray()
+        val scope=java.util.UUID.randomUUID()
+        fun src(name:String,value:String)=IncrementalArchive.ApprovedSource(PortableBackup.Source(name,value.toByteArray().size.toLong()){value.byteInputStream()},1000L)
+        try{
+            first.outputStream().use{IncrementalArchive.write(it,password,scope,listOf(src("files/old.txt","old"),src("files/same.txt","same")),true)}
+            val base=IncrementalArchive.restoreChain(listOf({first.inputStream()}),password,scratch,out,1024*1024)
+            out.listFiles()?.forEach{it.deleteRecursively()}
+            second.outputStream().use{IncrementalArchive.write(it,password,scope,listOf(src("files/new.txt","new"),src("files/same.txt","same")),true,base)}
+            val result=IncrementalArchive.restoreChain(listOf({first.inputStream()},{second.inputStream()}),password,scratch,out,1024*1024)
+            assertEquals(setOf("files/new.txt","files/same.txt"),result.index.entries.map{it.path}.toSet())
+            assertEquals("new",File(out,"files/new.txt").readText())
+            assertFalse(File(out,"files/old.txt").exists())
+        }finally{password.fill('\u0000');dir.deleteRecursively()}
+    }
+
+    /** Separate isolated emulator run installs a fixture APK using the real confirmation UI. */
+    @Test fun fixtureInstallRequest() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("relayInstallFixture")=="1")
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val root=File(context.cacheDir,"install-fixture-stage").apply { deleteRecursively();check(mkdir()) }
+        val source=File(context.cacheDir,"install-fixture.apk")
+        val pm=context.packageManager
+        val info=requireNotNull(pm.getPackageArchiveInfo(source.absolutePath,android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES))
+        assertEquals("kr.dot.relay.parallel",info.packageName)
+        val path="apps/"+info.packageName+"/base.apk"
+        val file=File(root,path);check(file.parentFile!!.mkdirs());source.copyTo(file)
+        val hashes=info.signingInfo?.apkContentsSigners.orEmpty().map{ sig->
+            java.security.MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString(""){"%02x".format(it.toInt() and 255)}
+        }.toSet()
+        val digest=DriveProtocol.sha256(file)
+        val app=RestoreApp(info.packageName,info.longVersionCode,requireNotNull(info.applicationInfo).minSdkVersion,emptySet(),hashes,file.length())
+        try{
+            kr.dot.relay.BackupPackageInstaller.request(context,app,root,listOf(PortableBackup.Entry(path,file.length(),digest)))
+            val end=android.os.SystemClock.elapsedRealtime()+120_000
+            while(kr.dot.relay.BackupPackageInstaller.pending(context)&&android.os.SystemClock.elapsedRealtime()<end) Thread.sleep(500)
+            assertFalse("Installer still pending",kr.dot.relay.BackupPackageInstaller.pending(context))
+            val installed=pm.getPackageInfo(info.packageName,android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+            assertEquals(info.longVersionCode,installed.longVersionCode)
+            assertEquals("APK 설치 및 패키지·버전·공개 서명 확인 완료. 앱 데이터와 실행은 미검증.",kr.dot.relay.BackupPackageInstaller.message(context))
+        }finally{root.deleteRecursively()}
+    }
 }

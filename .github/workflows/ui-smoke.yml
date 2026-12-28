@@ -95,6 +95,8 @@ jobs:
           adb -s emulator-5562 exec-out run-as kr.dot.relay cat cache/relay-fixture.relayenv > ui-evidence/relay-fixture.relayenv
           test -s ui-evidence/relay-fixture.relayenv
           sha256sum ui-evidence/relay-fixture.relayenv > ui-evidence/fixture-sha256.txt
+      - name: Verify actual Android APK installation (isolated synthetic fixture)
+        run: bash qa/backup-install-smoke.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
