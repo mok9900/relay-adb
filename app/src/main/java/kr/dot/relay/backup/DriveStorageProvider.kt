@@ -155,6 +155,7 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
         return success(request("GET",URI(base+"files?q="+enc(query)+"&fields=nextPageToken,files(id,name,size,sha256Checksum,appProperties,modifiedTime)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true"+suffix))).json()
     }
     fun quota(): JSONObject = success(request("GET",URI(base+"about?fields=storageQuota"))).json()
+    fun account(): JSONObject = success(request("GET",URI(base+"about?fields=user(permissionId,emailAddress)"))).json().getJSONObject("user")
     fun beginUpload(parentId: String, artifact: DriveEncryptedArtifact, backupId: String): DriveUploadSession {
         val account = accountBinding()
         require(account.isNotBlank() && backupId.matches(Regex("[A-Za-z0-9_-]{1,80}")))
