@@ -165,14 +165,38 @@ object PortableBackup {
         } finally { k.fill(0) }
     }
 
-    fun restore(input: InputStream, emptyStagingDir: File, maxTotalBytes: Long, password: CharArray): List<Entry> =
-        restore(input, password, emptyStagingDir, maxTotalBytes)
+    fun verify(input: InputStream, password: CharArray, maxTotalBytes: Long): List<Entry> =
+        parse(input, password, maxTotalBytes) { _, payload, length ->
+            transferExactly(payload, object : OutputStream() {
+                override fun write(b: Int) {}
+                override fun write(b: ByteArray, off: Int, len: Int) {}
+            }, length)
+        }
 
     fun restore(input: InputStream, password: CharArray, emptyStagingDir: File, maxTotalBytes: Long): List<Entry> {
-        require(maxTotalBytes >= 0)
         require(emptyStagingDir.isDirectory && !Files.isSymbolicLink(emptyStagingDir.toPath()) &&
             emptyStagingDir.list()?.isEmpty() == true) { "Private staging directory must be empty" }
         val root = emptyStagingDir.canonicalFile
+        return try {
+            parse(input, password, maxTotalBytes) { name, payload, length ->
+                val target = File(root, name).canonicalFile
+                require(target.path.startsWith(root.path + File.separator)) { "Path escapes staging" }
+                require(target.parentFile.isDirectory || target.parentFile.mkdirs()) { "Cannot create directory" }
+                require(target.createNewFile()) { "Entry collision" }
+                FileOutputStream(target).use { transferExactly(payload, it, length) }
+            }
+        } catch (e: Exception) {
+            // Only delete files within this exclusively owned, initially empty staging directory.
+            root.listFiles()?.forEach { it.deleteRecursively() }
+            throw e
+        }
+    }
+
+    private fun parse(
+        input: InputStream, password: CharArray, maxTotalBytes: Long,
+        consume: (String, InputStream, Long) -> ByteArray
+    ): List<Entry> {
+        require(maxTotalBytes >= 0)
         val raw = DataInputStream(input)
         val h = ByteArray(40).also(raw::readFully)
         val fields = ByteBuffer.wrap(h)
@@ -184,29 +208,28 @@ object PortableBackup {
             val count = payload.readInt()
             require(count in 0..MAX_ENTRIES)
             val names = HashSet<String>()
+            val directories = HashSet<String>()
             var used = 0L
             val result = ArrayList<Entry>()
             repeat(count) {
                 val name = validatePath(payload.readUTF())
-                require(names.add(name)) { "Duplicate entry" }
+                require(names.add(name) && name !in directories) { "Entry collision" }
+                var parent = name.substringBeforeLast('/', "")
+                while (parent.isNotEmpty()) {
+                    require(parent !in names) { "File/directory conflict" }
+                    directories.add(parent)
+                    parent = parent.substringBeforeLast('/', "")
+                }
                 val length = payload.readLong()
                 require(length >= 0 && length <= maxTotalBytes - used) { "Restore size exceeds approved limit" }
                 used += length
-                val target = File(root, name).canonicalFile
-                require(target.path.startsWith(root.path + File.separator)) { "Path escapes staging" }
-                require(target.parentFile.isDirectory || target.parentFile.mkdirs()) { "Cannot create directory" }
-                require(target.createNewFile()) { "Entry collision" }
-                val hash = FileOutputStream(target).use { transferExactly(payload, it, length) }
+                val hash = consume(name, payload, length)
                 val expected = ByteArray(32).also(payload::readFully)
                 require(MessageDigest.isEqual(hash, expected)) { "Entry checksum mismatch" }
                 result += Entry(name, length, hex(hash))
             }
             require(payload.read() == -1) { "Unexpected payload data" }
             return result
-        } catch (e: Exception) {
-            // Only delete files within this exclusively owned, initially empty staging directory.
-            root.listFiles()?.forEach { it.deleteRecursively() }
-            throw e
         } finally { k.fill(0) }
     }
 }
