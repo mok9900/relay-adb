@@ -152,6 +152,96 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
             } finally { if (ticket == generation) busy = false }
         }
     }
+
+    /** Requirement 70: user-selected read-only shared file on the already-approved ADB target.
+     * Existing pairing and transport identity are reused; no permission change or private app data. */
+    var remoteBackupActive by mutableStateOf(false); private set
+    private val remoteBackupCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var remoteBackupStream: AdbStream? = null
+    fun cancelSharedBackup() {
+        if (!remoteBackupActive) return
+        remoteBackupCancelled.set(true)
+        val current = remoteBackupStream
+        viewModelScope.launch(Dispatchers.IO) { runCatching { current?.close() } }
+    }
+    fun exportSharedBackup(path: String, uri: android.net.Uri, password: CharArray) {
+        val target = device
+        val session = transport
+        if (target == null || session == null || needsTrust || busy || terminalOpen ||
+            UpdateCoordinator.blocksAdb(getApplication())) {
+            password.fill('\u0000')
+            showStatus("확인된 ADB 연결과 유휴 셸이 필요합니다.")
+            return
+        }
+        if (path.toByteArray(Charsets.UTF_8).size > 1024 || uri.scheme != "content") {
+            password.fill('\u0000'); showStatus("지원되는 공유 파일 경로와 저장 위치를 선택하세요."); return
+        }
+        remoteBackupCancelled.set(false)
+        remoteBackupActive = true
+        task("ADB 공유 파일 읽기 및 암호화 중…", {
+            try {
+                kr.dot.relay.backup.SharedFilePathPolicy.requireAllowed(path,target.user)
+                fun quote(s:String) = "'" + s.replace("'","'\\''") + "'"
+                fun shell(command:String):String {
+                    check(!remoteBackupCancelled.get()) { "ADB 백업 취소" }
+                    val result=session.run(command)
+                    check(result.exit == 0 && !result.truncated) { "ADB 읽기 요청 거부 또는 응답 누락" }
+                    return result.stdout.trim()
+                }
+                val canonical=shell("realpath " + quote(path))
+                kr.dot.relay.backup.SharedFilePathPolicy.requireAllowed(canonical,target.user)
+                val qp=quote(canonical)
+                fun stamp() = shell("test -f $qp && stat -c '%s:%Y' $qp")
+                val before=stamp()
+                val length=before.substringBefore(':').toLong()
+                require(length>=0)
+                val fileName=BackupFileSelection.validate(canonical.substringAfterLast('/'))
+                val name="files/0-$fileName"
+                val meta=org.json.JSONObject().put("format",1).put("schema",1).put("restoreEngine",1).put("migration",0)
+                    .put("scope","adb-explicit-single-file").put("backupId",java.util.UUID.randomUUID().toString())
+                    .put("sourceAppVersion", BuildConfig.VERSION_NAME).put("createdAt",java.time.Instant.now().toString())
+                    .put("credentials","excluded").put("appPrivateData","excluded")
+                    .put("files",org.json.JSONArray().put(org.json.JSONObject().put("path",name).put("length",length)))
+                val environment=org.json.JSONObject().put("scope","trusted-adb-target").put("model",target.model)
+                    .put("androidVersion",target.release).put("apiLevel",target.sdk).put("securityPatch",target.patch)
+                    .put("user",target.user)
+                for (key in listOf("ro.product.manufacturer","ro.product.device","ro.product.cpu.abilist","ro.build.id")) {
+                    environment.put(key,runCatching { shell("getprop $key") }.getOrDefault("unavailable"))
+                    check(session.isConnected) { "ADB 연결이 종료됐습니다." }
+                }
+                val listing=session.run("pm list packages --user ${target.user}")
+                val packageIndex=org.json.JSONObject().put("scope","ADB package names only; APK/data not collected")
+                    .put("apps",org.json.JSONArray()).put("packages",org.json.JSONArray(
+                        if(listing.exit==0) listing.stdout.lineSequence().filter{it.startsWith("package:")}.map{it.removePrefix("package:").trim()}.toList() else emptyList<String>()))
+                    .put("packagesTruncated",listing.truncated).put("packagesRead",listing.exit==0)
+                fun json(p:String, obj:org.json.JSONObject):kr.dot.relay.backup.PortableBackup.Source {
+                    val bytes=obj.toString().toByteArray(Charsets.UTF_8)
+                    return kr.dot.relay.backup.PortableBackup.Source(p,bytes.size.toLong()) { bytes.inputStream() }
+                }
+                val source=kr.dot.relay.backup.PortableBackup.Source(name,length) {
+                    check(stamp()==before && shell("realpath " + qp)==canonical) { "원본 파일 변경 감지" }
+                    check(!remoteBackupCancelled.get()) { "ADB 백업 취소" }
+                    val stream=session.openStream("sync:")
+                    remoteBackupStream=stream
+                    try {
+                        kr.dot.relay.backup.AdbSharedFileSync.openReceive(stream.openInputStream(),stream.openOutputStream(),canonical,target.user,length) { try { stream.close() } finally { remoteBackupStream=null } }
+                    } catch(e:Exception) { runCatching { stream.close() }; throw e }
+                }
+                val sources=listOf(json("manifest.json",meta),json("environment.json",environment),json("apps-index.json",packageIndex),source)
+                val total=sources.fold(0L){n,f->Math.addExact(n,f.length)}
+                val resolver=getApplication<Application>().contentResolver
+                val saved=resolver.openOutputStream(uri,"w")?.use { kr.dot.relay.backup.PortableBackup.write(it,password,sources) }
+                    ?: throw IOException("저장 위치 열기 실패")
+                check(stamp()==before) { "원본 파일이 읽는 동안 변경됐습니다." }
+                val verified=resolver.openInputStream(uri)?.use { kr.dot.relay.backup.PortableBackup.verify(it,password,total) }
+                    ?: throw IOException("저장 데이터 재검증 실패")
+                check(saved==verified)
+                "ADB 공유 파일 1개 · $length B · 암호화 및 저장 후 체크섬 확인 완료"
+            } finally { remoteBackupStream=null; remoteBackupActive=false; password.fill('\u0000') }
+        }) { result -> status=result }
+        if (!busy) { remoteBackupActive=false; password.fill('\u0000') }
+    }
+
     fun readAddresses() {
         viewModelScope.launch { addresses = withContext(Dispatchers.IO) { networks.snapshot() } }
     }

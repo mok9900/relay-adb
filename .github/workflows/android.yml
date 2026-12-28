@@ -42,8 +42,12 @@ jobs:
           test -f "$sdk/platforms/android-35/android.jar"
           test -x "$sdk/build-tools/35.0.0/apksigner"
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
+      - name: Companion synthetic unit tests
+        run: python3 -m unittest discover -s companion -p 'test_*.py'
       - name: Unit tests, Android Lint and release APK build
         run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+      - name: Summarize verified JUnit results
+        run: python3 qa/report_tests.py app/build/test-results/testDebugUnitTest
       - name: Sign APK with the provisioned, pinned release key
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
         env:

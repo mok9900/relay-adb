@@ -40,6 +40,10 @@ a exec-out screencap -p > "$out/phone-light-apps-disconnected.png"
 ui "연결" tap
 ui "Relay ADB / 연결"
 a exec-out screencap -p > "$out/phone-light-connection.png"
+ui "더보기" tap
+ui "백업" tap
+ui "백업 및 마이그레이션"
+a exec-out screencap -p > "$out/phone-light-backup.png"
 a shell cmd uimode night yes
 launch
 ui "기기 개요"
@@ -50,6 +54,9 @@ launch
 ui "앱" tap
 ui "앱을 선택하면 여기에 상세 정보가 표시됩니다."
 a exec-out screencap -p > "$out/tablet-dark-apps-disconnected.png"
+ui "백업" tap
+ui "백업 및 마이그레이션"
+a exec-out screencap -p > "$out/tablet-dark-backup.png"
 a shell wm size reset
 a shell wm density reset
-printf '%s\n' 'PASS: rendered Android emulator navigation, light/dark overview and wide app workspace. No ADB pairing or populated package metadata tested.' | tee "$out/result.txt"
+printf '%s\n' 'PASS: rendered Android emulator navigation, light/dark overview and wide app workspace. Backup Center rendered; no ADB pairing or live cloud account tested.' | tee "$out/result.txt"
