@@ -32,7 +32,7 @@ try: nodes=list(E.parse('ui-evidence/install-window.xml').iter('node'))
 except Exception: nodes=[]
 if any('Relay ADB' in n.get('text','') and '병행' in n.get('text','') for n in nodes):
  for n in nodes:
-  if n.get('text')=='Install' and 'packageinstaller' in n.get('package',''):
+  if n.get('text','').casefold()=='install' and n.get('resource-id')=='android:id/button1' and n.get('package')=='com.android.packageinstaller':
    x,y,z,w=map(int,re.findall(r'\d+',n.get('bounds','')))
    print((x+z)//2,(y+w)//2); break
 PY
