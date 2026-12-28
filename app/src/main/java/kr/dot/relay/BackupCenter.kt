@@ -11,6 +11,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -42,6 +45,19 @@ internal object BackupFileSelection {
 internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     private val resolver get() = getApplication<Application>().contentResolver
     private val engine get() = ApplicationBackupEngine(getApplication<Application>())
+    private val journal = BackupJobJournal(File(app.noBackupFilesDir,"backup-job-v1.bin"))
+    private var job: Job? = null
+    var writtenBytes by mutableStateOf(0L); private set
+    var plannedBytes by mutableStateOf(0L); private set
+    fun cancel() { job?.cancel() }
+    private fun startCheckpoint(): UUID {
+        val previous=journal.read()
+        if (previous!=null && previous.state !in setOf(BackupJobState.COMPLETED,BackupJobState.PARTIALLY_COMPLETED,BackupJobState.CANCELLED,BackupJobState.FAILED))
+            journal.update(previous.jobId,BackupJobState.CANCELLED,previous.verifiedBytes)
+        val id=UUID.randomUUID();journal.create(id,BackupJobKind.BACKUP)
+        for (state in listOf(BackupJobState.SCANNING,BackupJobState.ESTIMATING,BackupJobState.AWAITING_CONFIRMATION,BackupJobState.EXPORTING)) journal.update(id,state,0)
+        return id
+    }
     var active by mutableStateOf(false); private set
     var stage by mutableStateOf("대기"); private set
     var status by mutableStateOf("사용자가 선택한 파일과 APK만 수집합니다."); private set
@@ -70,10 +86,11 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     private fun work(label: String, operation: suspend () -> Unit) {
         if (active) return
         active = true
+        plannedBytes=0L;writtenBytes=0L
         stage = label
-        viewModelScope.launch {
+        job = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { operation() }
-            catch (e: CancellationException) { stage = "취소"; throw e }
+            catch (e: CancellationException) { stage = "취소"; status = "작업 중단. 미완성 백업은 복원할 수 없습니다."; throw e }
             catch (e: Exception) { stage = "실패"; status = "작업 실패: " + e.javaClass.simpleName + (e.message?.take(160)?.let { ": $it" } ?: "") }
             finally { active = false }
         }
@@ -115,14 +132,17 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         backupVerified = false
         val cut = files.toList()
         val packages = selectedApps.toSet()
+        val scanned = inventory
         work("암호화·저장") {
             try {
                 val result = withContext(Dispatchers.IO) {
+                    val id = startCheckpoint()
+                    try {
                     require(uri.scheme == "content")
                     val device = DeviceEnvironmentScanner.scan(getApplication<Application>())
                     val export = engine.prepare(packages)
                     val meta = JSONObject().apply {
-                        put("format", 1); put("schema", 1); put("backupId", UUID.randomUUID().toString())
+                        put("format", 1); put("schema", 1); put("restoreEngine",1); put("migration",0); put("backupId", UUID.randomUUID().toString())
                         put("sourceAppVersion", BuildConfig.VERSION_NAME)
                         put("createdAt", java.time.Instant.now().toString())
                         put("scope", "explicitly-selected-local-user")
@@ -139,6 +159,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         json("environment.json", device.toJson().toString()),
                         json("apps-index.json", export.indexJson().toString())
                     )
+                    if (scanned != null) sources += json("local-inventory.json", scanned.toJson().toString())
+                    sources += json("relay-appearance.json", JSONObject().put("theme", getApplication<Application>().getSharedPreferences("appearance",android.content.Context.MODE_PRIVATE).getString("theme","SYSTEM")).toString())
                     cut.forEachIndexed { i, f ->
                         sources += PortableBackup.Source("files/$i-${f.name}", f.bytes) {
                             resolver.openInputStream(f.uri) ?: throw IOException("선택 파일 열기 실패")
@@ -148,14 +170,32 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         sources += PortableBackup.Source(f.path, f.length) { f.open() }
                     }
                     val total = sources.fold(0L) { n, f -> Math.addExact(n, f.length) }
+                    journal.update(id,BackupJobState.PACKAGING,0)
+                    journal.update(id,BackupJobState.ENCRYPTING,0)
+                    val coroutine = currentCoroutineContext()
+                    plannedBytes = total; writtenBytes = 0L
+                    val watched = sources.map { src -> PortableBackup.Source(src.path,src.length) {
+                        object : java.io.FilterInputStream(src.open()) {
+                            override fun read(): Int { coroutine.ensureActive(); return super.read().also { if(it>=0) writtenBytes++ } }
+                            override fun read(b:ByteArray,off:Int,len:Int): Int {
+                                coroutine.ensureActive(); return super.read(b,off,len).also { if(it>0) writtenBytes+=it }
+                            }
+                        }
+                    } }
                     val saved = resolver.openOutputStream(uri, "w")?.use {
-                        PortableBackup.write(it, password, sources)
+                        PortableBackup.write(it, password, watched)
                     } ?: throw IOException("선택 저장소를 열 수 없습니다.")
+                    journal.update(id,BackupJobState.VERIFYING,0)
                     val checked = resolver.openInputStream(uri)?.use {
-                        PortableBackup.verify(it, password, total)
+                        PortableBackup.verify(object:java.io.FilterInputStream(it) {
+                            override fun read(): Int { coroutine.ensureActive(); return super.read() }
+                            override fun read(b:ByteArray,off:Int,len:Int): Int { coroutine.ensureActive(); return super.read(b,off,len) }
+                        }, password, total)
                     } ?: throw IOException("저장 후 다시 읽기 실패")
                     check(saved == checked) { "저장 후 무결성 불일치" }
-                    "${checked.size}개 항목 · $total 바이트 검증, APK 제외 ${export.exclusions.size}건"
+                    journal.update(id,if(export.apps.size==packages.size) BackupJobState.COMPLETED else BackupJobState.PARTIALLY_COMPLETED,total)
+                    "${checked.size}개 항목 · $total 바이트 검증, APK 및 제외 정보 ${export.exclusions.size}건"
+                    } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
                 }
                 backupVerified = true
                 stage = "검증 완료"
@@ -178,7 +218,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     require(records.any { it.path == "manifest.json" }) { "Relay 환경 매니페스트가 없습니다." }
                     require(File(root, "manifest.json").length() in 1..8_000_000)
                     val manifest = JSONObject(File(root, "manifest.json").readText())
-                    require(manifest.getInt("schema") == 1 && manifest.getInt("format") == 1)
+                    require(BackupFormatCompatibility.supports(BackupFormatIdentity(manifest.getInt("format"),manifest.getInt("schema"),manifest.optInt("restoreEngine",1),manifest.optInt("migration",0))))
                     val appIndex = File(root, "apps-index.json")
                     require(appIndex.isFile && appIndex.length() in 1..16_000_000)
                     val array = JSONObject(appIndex.readText()).getJSONArray("apps")
@@ -267,10 +307,11 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() { staging?.deleteRecursively(); super.onCleared() }
 }
 
-@Composable internal fun BackupCenter(model: BackupCenterModel) {
+@Composable internal fun BackupCenter(model: BackupCenterModel, drive: DriveTransferModel) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var showDrive by rememberSaveable { mutableStateOf(false) }
     var installChoice by remember { mutableStateOf<RestoreApp?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(Unit) { while (true) { model.refreshInstallStatus(); delay(1500) } }
@@ -293,7 +334,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
         RelayTag(model.stage, model.backupVerified)
         Text(model.status, style = MaterialTheme.typography.bodySmall)
-        if (model.active) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장") TextButton(model::cancel) { Text("작업 중단") } }
         HorizontalDivider()
         Text("1. 수집 대상", style = MaterialTheme.typography.titleMedium)
         OutlinedButton({ selectFiles.launch(arrayOf("image/*","video/*","audio/*","application/*","text/*")) }, enabled = !model.active) { Text("파일 직접 선택") }
@@ -304,7 +345,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             OutlinedTextField(query, { query = it }, label = { Text("앱 이름 / 패키지 검색") }, modifier = Modifier.fillMaxWidth())
             inv.apps.filter { it.label.contains(query, true) || it.packageName.contains(query, true) }.take(30).forEach { app ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
+                    BackupAppIcon(app.packageName)
+                    Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
                     Checkbox(app.packageName in model.selectedApps, { model.chooseApp(app.packageName, it) }, enabled = !model.active && app.apkComplete && !app.system)
                 }
             }
@@ -338,5 +380,24 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
             OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }
         }
+        HorizontalDivider()
+        OutlinedButton({ showDrive = !showDrive }, modifier = Modifier.fillMaxWidth()) { Text(if (showDrive) "Drive 전송 닫기" else "Google Drive 직접 전송") }
+        if (showDrive) DriveTransferPanel(drive) {
+            DrivePickerConsent(onDestination = { d -> if (d == null) drive.disconnect() else drive.attach(d) }, enabled = !drive.active && !model.active)
+        }
     }
+}
+
+@Composable private fun BackupAppIcon(packageName: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val image by produceState<android.graphics.Bitmap?>(null,packageName) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val icon = ApplicationBackupEngine(context).icon(packageName) ?: return@runCatching null
+                val b = android.graphics.Bitmap.createBitmap(72,72,android.graphics.Bitmap.Config.ARGB_8888)
+                icon.setBounds(0,0,72,72); icon.draw(android.graphics.Canvas(b)); b
+            }.getOrNull()
+        }
+    }
+    image?.let { Image(it.asImageBitmap(),contentDescription=null,modifier=Modifier.size(40.dp)) }
 }

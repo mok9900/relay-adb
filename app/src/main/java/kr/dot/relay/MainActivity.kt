@@ -58,6 +58,7 @@ private enum class Screen(val label: String) {
 }
 @Composable private fun Relay(model: RelayModel, theme: RelayTheme, onTheme: (RelayTheme) -> Unit) {
     val backup: BackupCenterModel = viewModel()
+    val drive: DriveTransferModel = viewModel()
     var selected by rememberSaveable { mutableStateOf(Screen.Overview) }
     var more by remember { mutableStateOf(false) }
     val compact = listOf(Screen.Overview, Screen.Session, Screen.Apps, Screen.Terminal)
@@ -109,9 +110,9 @@ private enum class Screen(val label: String) {
                         Screen.Apps -> PackageWorkspace(model)
                         Screen.Terminal -> TerminalScreen(model)
                         Screen.Logs -> LogsScreen(model)
-                        Screen.Updates -> UpdateCenter(expert = model.expert) { backup.active || backup.installPending || model.busy || model.scanning || model.terminalOpen || model.device != null }
+                        Screen.Updates -> UpdateCenter(expert = model.expert) { drive.active || backup.active || backup.installPending || model.busy || model.scanning || model.terminalOpen || model.device != null }
                         Screen.Settings -> SettingsScreen(model, theme, onTheme)
-                        Screen.Backup -> BackupCenter(backup)
+                        Screen.Backup -> BackupCenter(backup, drive)
                     }
                 }
             }
