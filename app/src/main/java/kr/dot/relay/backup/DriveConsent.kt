@@ -26,6 +26,7 @@ class DriveDestination internal constructor(
         require(accountId.isNotBlank() && accountEmail.isNotBlank())
         DriveProtocol.id(folderId)
     }
+    internal fun binding(): String = accountId
     fun provider(): DriveStorageProvider = DriveStorageProvider(
         accessToken = { consent.accessToken() },
         accountBinding = { accountId }

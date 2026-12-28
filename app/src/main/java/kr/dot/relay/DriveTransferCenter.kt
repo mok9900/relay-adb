@@ -24,6 +24,10 @@ internal data class DriveBackupRow(val id: String, val name: String, val bytes: 
 internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     private val stageRoot=File(app.cacheDir,"relay-drive-stage").apply{mkdirs()}
     private val vault=DriveUploadVault(app,stageRoot)
+    private val downloadVault=DriveDownloadVault(app,stageRoot)
+    private var pendingDownload: PendingDriveDownload?=null
+    var downloadPending by mutableStateOf(false); private set
+    var downloadBlocked by mutableStateOf(false); private set
     var vaultReady by mutableStateOf(false); private set
     var vaultPending by mutableStateOf(false); private set
     var wifiOnly by mutableStateOf(true); private set
@@ -67,7 +71,15 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     private var session: DriveUploadSession? = null
     var hasDownload by mutableStateOf(false); private set
     private val resolver get() = getApplication<Application>().contentResolver
-    init { viewModelScope.launch { try { val saved=withContext(Dispatchers.IO){vault.load()}; if(saved!=null) { savedPending=saved;vaultPending=true;status="중단된 업로드 발견. 복구 암호 인증 및 같은 Drive 폴더 재승인 필요." } } catch(_:Exception) { vaultBlocked=true;status="저장 업로드 상태를 검증할 수 없습니다. 임시 상태를 정리해야 합니다." } finally { vaultReady=true } } }
+    init { viewModelScope.launch {
+        try { val saved=withContext(Dispatchers.IO){vault.load()}; if(saved!=null) { savedPending=saved;vaultPending=true;status="중단된 업로드 발견. 복구 암호 인증 및 같은 Drive 폴더 재승인 필요." } }
+        catch(_:Exception) { vaultBlocked=true;status="저장 업로드 상태를 검증할 수 없습니다. 임시 상태를 정리해야 합니다." }
+        try {
+            val saved=withContext(Dispatchers.IO){downloadVault.load()}
+            if(saved!=null){pendingDownload=saved;downloadPending=true;downloadStage=saved.stage;status="중단된 다운로드 발견. 동일 계정·폴더·파일을 다시 선택하고 복구 암호를 입력하세요."}
+        } catch(_:Exception){downloadBlocked=true;status="저장 다운로드 상태가 손상되었거나 캐시가 없습니다. 임시 다운로드를 정리하세요."}
+        finally{vaultReady=true}
+    } }
     fun authenticateSaved(password:CharArray) {
         if(active){password.fill('\u0000');return}
         work("저장된 암호화 패키지 재검증") {
@@ -100,7 +112,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         val p=d.provider(); val id=d.folderId; val label=d.accountEmail
         val info = withContext(Dispatchers.IO) { p.folder(id) }
         // Changing account/folder invalidates the live upload session, not user files.
-        if (folderId != id || account != label) { downloadRow = null; downloadStage?.delete(); downloadStage = null; hasDownload = false; rows = emptyList(); nextPage = null; moreAvailable = false }
+        if (folderId != id || destination?.binding() != d.binding()) { downloadRow = null; downloadedVerified=false; hasDownload = false; rows = emptyList(); nextPage = null; moreAvailable = false }
         destination?.disconnect(); destination=d
         provider = p; connected=true; folderId = id; folderName = info.getString("name"); account = label
         status = "선택 폴더 확인 완료"
@@ -108,7 +120,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         if (active) return
         destination?.disconnect(); destination=null; provider = null; connected=false; rows = emptyList()
-        nextPage = null; moreAvailable = false; status = "앱에서 Drive 연결 정보 제거 완료"
+        nextPage = null; moreAvailable = false; downloadedVerified=false;hasDownload=false;downloadRow=null;status = "앱에서 Drive 연결 정보 제거 완료. 암호화된 중단 파일은 명시적 정리 전까지 유지."
     }
     fun stop() { job?.cancel() }
     fun loadList(next: Boolean = false) = work("백업 목록 조회") {
@@ -138,6 +150,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         val obj = withContext(Dispatchers.IO) { p.createFolder(folderId,name) }
         folderId = obj.getString("id"); folderName = obj.getString("name")
         session = null; rows = emptyList(); nextPage = null; moreAvailable = false
+        downloadedVerified=false;hasDownload=false;downloadRow=null
         status = "새 폴더 선택 완료"
     }
     fun prepare(uri: Uri, password: CharArray) {
@@ -188,27 +201,66 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         status = "Drive 업로드 SHA-256 확인 완료 · 파일 ID $result"
     }
     fun download(row: DriveBackupRow,password:CharArray) {
-        if (active) { password.fill('\u0000'); return }
+        if (active || !vaultReady || downloadBlocked) { password.fill('\u0000'); return }
         work("Drive 다운로드 및 무결성 확인") {
             try {
                 val p = provider ?: throw DriveAuthorizationRequired()
+                val d = destination ?: throw DriveAuthorizationRequired()
+                require(rows.any { it.id==row.id && it.bytes==row.bytes && it.sha==row.sha }) { "백업 목록을 새로 조회하세요." }
                 networkAllowed()
-                if (row != downloadRow) { downloadStage?.delete(); downloadStage = temp(); downloadRow = row }
-                val target = requireNotNull(downloadStage)
-                downloadedVerified = false; hasDownload = false
-                withContext(Dispatchers.IO) {
-                    require(row.bytes - target.length() < target.parentFile!!.usableSpace)
-                    val ctx = currentCoroutineContext()
-                    p.download(row.id,target,row.bytes,row.sha,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
-                    target.inputStream().use { PortableBackup.verify(it,password,Long.MAX_VALUE) }
+                val prior = pendingDownload
+                val pending = if(prior!=null) {
+                    if(!prior.record.matches(d.binding(),folderId,row.id,row.bytes,row.sha)) {
+                        status="기존 다운로드의 계정·폴더·파일 또는 체크섬과 다릅니다. 같은 파일을 다시 선택하거나 임시 다운로드를 정리하세요."
+                        return@work
+                    }
+                    prior
+                } else {
+                    val name="relay-download-${UUID.randomUUID()}.relayenv"
+                    val record=DriveDownloadRecord(d.binding(),folderId,row.id,row.bytes,row.sha,name)
+                    val target=File(stageRoot,name)
+                    withContext(Dispatchers.IO){p.verifyDownloadTarget(record)}
+                    withContext(NonCancellable){
+                        withContext(Dispatchers.IO){
+                            require(target.createNewFile())
+                            try{downloadVault.save(record,target)}catch(e:Exception){target.delete();throw e}
+                        }
+                        PendingDriveDownload(record,target).also { pendingDownload=it;downloadPending=true }
+                    }
                 }
-                downloadedVerified = true; hasDownload = true
-                status = "Google Drive 체크섬 및 패키지 인증 완료. 암호화 파일로 저장하거나 복원 센터에서 열 수 있습니다."
-            } finally { password.fill('\u0000') }
+                val target=pending.stage
+                downloadStage=target;downloadRow=row
+                downloadedVerified=false;hasDownload=false
+                try{
+                    withContext(Dispatchers.IO) {
+                        p.verifyDownloadTarget(pending.record)
+                        require(target.length() in 0..row.bytes && row.bytes-target.length() < target.parentFile!!.usableSpace)
+                        val ctx=currentCoroutineContext()
+                        p.download(row.id,target,row.bytes,row.sha,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
+                        target.inputStream().use { PortableBackup.verify(it,password,Long.MAX_VALUE) }
+                    }
+                }catch(e:DriveDownloadIntegrityFailure) {
+                    withContext(Dispatchers.IO){downloadVault.discard()}
+                    pendingDownload=null;downloadPending=false;downloadStage=null;downloadRow=null
+                    status="다운로드 체크섬 불일치. 손상된 임시 파일만 제거했습니다. 다시 선택하세요."
+                    return@work
+                }
+                downloadedVerified=true;hasDownload=true
+                status="Google Drive 체크섬 및 복구 암호 인증 완료. 암호화 파일로 저장하거나 복원 센터에서 열 수 있습니다."
+            } finally {password.fill('\u0000')}
         }
     }
+    fun discardDownload() = work("다운로드 임시 상태 정리") {
+        withContext(Dispatchers.IO){downloadVault.discard()}
+        pendingDownload=null;downloadPending=false;downloadBlocked=false;downloadStage=null;downloadRow=null
+        downloadedVerified=false;hasDownload=false
+        status="다운로드 임시 파일 및 세션만 정리 완료"
+    }
     fun saveDownload(uri:Uri) = work("암호화 파일 내보내기") {
-        require(downloadedVerified)
+        require(downloadedVerified && connected && destination!=null)
+        val record=requireNotNull(pendingDownload).record
+        val row=requireNotNull(downloadRow)
+        require(record.matches(requireNotNull(destination).binding(),folderId,row.id,row.bytes,row.sha))
         val file = requireNotNull(downloadStage)
         withContext(Dispatchers.IO) {
             val expected = requireNotNull(downloadRow)
@@ -226,12 +278,12 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         status = "암호화 다운로드 파일 저장 및 재검증 완료"
     }
     fun discard() = work("임시 암호화 전송 상태 정리") {
-        withContext(Dispatchers.IO){vault.clear();savedPending?.stage?.delete()}
+        withContext(Dispatchers.IO){vault.clear();savedPending?.stage?.delete();downloadVault.discard()}
         savedPending=null;vaultPending=false;vaultBlocked=false;session = null; artifact = null; staged?.delete(); staged = null
-        downloadStage?.delete(); downloadStage = null; downloadRow = null; downloadedVerified = false; hasDownload = false
+        pendingDownload=null;downloadPending=false;downloadBlocked=false;downloadStage=null;downloadRow=null;downloadedVerified=false;hasDownload=false
         progress = 0; total = 0; status = "임시 암호화 파일 정리 완료"
     }
-    override fun onCleared() { destination?.disconnect(); if(!vaultPending)staged?.delete(); downloadStage?.delete(); super.onCleared() }
+    override fun onCleared() { destination?.disconnect(); if(!vaultPending)staged?.delete(); if(!downloadPending)downloadStage?.delete(); super.onCleared() }
 }
 
 @Composable internal fun DriveTransferPanel(model: DriveTransferModel, connect: @Composable ()->Unit) {
@@ -281,6 +333,10 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         if(model.moreAvailable) TextButton({model.loadList(true)},enabled=!model.active){Text("다음 페이지")}
         if(model.hasDownload) OutlinedButton({save.launch("Relay-${UUID.randomUUID()}.relayenv")},enabled=!model.active){Text("검증된 다운로드 파일 저장")}
         TextButton(model::disconnect,enabled=!model.active){Text("앱 내 Drive 연결 해제")}
+    }
+    if(model.downloadPending || model.downloadBlocked) {
+        Text("다운로드 임시 파일은 연결 해제·앱 재시작 시에도 보존됩니다. 같은 계정, 폴더, 파일을 다시 선택하고 복구 암호를 입력해야 재개됩니다.",style=MaterialTheme.typography.bodySmall)
+        TextButton(model::discardDownload,enabled=!model.active && model.vaultReady){Text("임시 다운로드만 정리")}
     }
     if(model.vaultPending || model.vaultBlocked) Text("보존된 세션은 임시 정리 전까지 유지됩니다. Drive 계정과 폴더를 변경하지 마세요.",style=MaterialTheme.typography.bodySmall)
     TextButton(model::discard,enabled=!model.active && model.vaultReady){Text("임시 암호화 파일 및 전송 세션 정리")}
