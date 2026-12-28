@@ -80,7 +80,7 @@ jobs:
           AVDEOF
           emulator -list-avds | grep -Fx RelayUiApi30
           adb start-server
-          nohup emulator -avd RelayUiApi30 -port 5562 -no-window -no-snapshot -gpu swiftshader_indirect -no-audio -no-boot-anim > ui-evidence/boot.log 2>&1 </dev/null &
+          nohup emulator -avd RelayUiApi30 -port 5562 -no-window -no-snapshot-load -no-snapshot-save -feature -Vulkan -gpu swiftshader_indirect -no-audio -no-boot-anim > ui-evidence/boot.log 2>&1 </dev/null &
           ep=$!
           printf 'RELAY_EMU_PID=%s\n' "$ep" >> "$GITHUB_ENV"
       - name: Compile debug build
@@ -92,7 +92,7 @@ jobs:
       - name: Instrumented fixture backup and restore
         id: fixture
         run: |
-          ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest -PrelayQaFixtures=true -Pandroid.testInstrumentationRunnerArguments.relayExportFixture=1
+          ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest -PrelayQaFixtures=true -Pandroid.testInstrumentationRunnerArguments.relayExportFixture=1 -Pandroid.testInstrumentationRunnerArguments.relayDownloadFixture=1
           mapfile -t fixtures < <(adb -s emulator-5562 shell ls /sdcard/Download/RelayTestFixtures | tr -d '\r' | grep -E '^relay-fixture-[a-f0-9-]+\.relayenv$')
           test "${#fixtures[@]}" -eq 1
           adb -s emulator-5562 pull "/sdcard/Download/RelayTestFixtures/${fixtures[0]}" ui-evidence/relay-fixture.relayenv
@@ -133,14 +133,21 @@ jobs:
               assert report["status"]=="verified-files-only" and report["verified"]==report["planned"] and report["verified"]>0,report
               print(json.dumps(report))
           PY
-      - name: Exercise scheduled backup with system SAF consent
+      - name: Reinstall fixture test runner removed by Gradle
         if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
+        id: runner
+        run: |
+          adb -s emulator-5562 install -r app/build/outputs/apk/debug/app-debug.apk
+          adb -s emulator-5562 install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb -s emulator-5562 shell pm list instrumentation | grep -F 'kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner'
+      - name: Exercise scheduled backup with system SAF consent
+        if: ${{ !cancelled() && steps.runner.conclusion == 'success' }}
         run: |
           adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.ScheduledBackupAndroidTest -e relayScheduleFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/scheduled-backup-device.txt
           grep -Fq 'OK (1 test)' ui-evidence/scheduled-backup-device.txt
           ! grep -Fq 'AssumptionViolatedException' ui-evidence/scheduled-backup-device.txt
       - name: Exercise allowlisted settings with Android special-access consent
-        if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
+        if: ${{ !cancelled() && steps.runner.conclusion == 'success' }}
         run: |
           adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.SafeSettingsAndroidTest -e relaySettingsFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/settings-restore-device.txt
           grep -Fq 'OK (1 test)' ui-evidence/settings-restore-device.txt
@@ -151,6 +158,7 @@ jobs:
       - name: Exercise native snapshot console (disposable emulator)
         if: always()
         run: |
+          adb -s emulator-5562 emu avd snapshot list > ui-evidence/snapshot-console-raw.txt 2>&1 || true
           python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only > ui-evidence/snapshot-list.json || echo "AVD listing not verified" > ui-evidence/snapshot-status.txt
           if test ! -f ui-evidence/snapshot-status.txt; then
             python3 companion/relay_snapshot.py snapshot-save --serial emulator-5562 --label after-fixture --confirm-local-snapshot > ui-evidence/snapshot-save.json || echo "Snapshot save not verified" > ui-evidence/snapshot-status.txt

@@ -15,3 +15,7 @@ Official references:
 - https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker
 
 Tests use synthetic byte fixtures and fake HTTP, not real OAuth, quota or Drive uploads. The provider is not a finished UI or background job engine.
+
+## Cross-process download recovery
+
+A private Android Keystore AES-GCM AtomicFile stores only authenticated account binding, explicitly selected folder ID, selected file ID, expected size and Drive SHA-256, and an opaque private stage basename. Neither password, OAuth token, display name, nor source path is serialized. The encrypted stage is retained in app cache across process stops and disconnect. On restart it is never automatically transferred: reselect the same account, folder and listed file and enter the recovery password. Every attempt validates fresh Drive metadata (account, exact parent, app marker, size and checksum), resumes at the staged byte count, checks full hash, and authenticates the package with recovery password before exposing export. A hash mismatch deletes only the invalid local download; inability to authenticate the saved state requires explicit discard. New/different selections cannot overwrite the saved partial; choose the download-only discard button first. Cache eviction can prevent resume; no cloud files are deleted. No live account was used for tests.
