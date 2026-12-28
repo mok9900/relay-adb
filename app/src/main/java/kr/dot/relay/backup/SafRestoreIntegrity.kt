@@ -94,6 +94,10 @@ internal class SafRestoreDestination(context: Context, private val tree: Uri) {
         created[newId]=parentId to actual
         return result
     }
+    fun matchesCreated(doc: Uri):Boolean = runCatching {
+        val (parentId,expected)=created[id(doc)] ?: return false
+        children(parentId).singleOrNull { it.id==expected.id }==expected
+    }.getOrDefault(false)
     /** Never delete an unknown or renamed document after a failed write. */
     fun deleteIncomplete(doc: Uri): Boolean = runCatching {
         val docId=id(doc)
