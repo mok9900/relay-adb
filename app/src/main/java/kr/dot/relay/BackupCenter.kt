@@ -72,7 +72,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var treeScan by mutableStateOf<SafTreeScan?>(null); private set
     private val treeCancelled=java.util.concurrent.atomic.AtomicBoolean(false)
     private var restoredTreeDirs:List<String> = emptyList()
+    private var restoredTreeMime:Map<String,String> = emptyMap()
+    var safeSettingsMetadata by mutableStateOf<Map<String,String>>(emptyMap()); private set
     fun scanTree(uri:Uri) = work("선택 폴더 분석") {
+        treeScan=null
         treeCancelled.set(false)
         val selected=withContext(Dispatchers.IO){SafTreeScanner(getApplication<Application>()).scan(uri,cancelled={treeCancelled.get()})}
         treeScan=selected;stage="대기";status="선택 폴더: 파일 ${selected.files.size}개 · 디렉터리 ${selected.directories.size}개 · 제외 ${selected.skips.size}건"
@@ -95,12 +98,15 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) { BackupPackageInstaller.request(getApplication<Application>(), app, root, copies) }
         refreshInstallStatus(); stage = "Android 설치 승인 대기"
     }
-    init { viewModelScope.launch(Dispatchers.IO) { getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("relay-(restore|incremental-scratch)-[0-9a-f-]{36}")) }?.forEach { it.deleteRecursively() } } }
+    init {
+        val oldScratch=getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("relay-(restore|incremental-scratch)-[0-9a-f-]{36}")) }.orEmpty()
+        viewModelScope.launch(Dispatchers.IO){ oldScratch.forEach { it.deleteRecursively() } }
+    }
     private var staging: File? = null
     private var restoredEntries: List<PortableBackup.Entry> = emptyList()
     val canExportFiles: Boolean get() = staging != null && (restoredEntries.any { it.path.startsWith("files/") } || restoredTreeDirs.isNotEmpty())
     private fun invalidateRestore():File? {
-        val old=staging;staging=null;restoredEntries=emptyList();restorePlan=null;restoreSummary="";stagingIncremental=false;restoredTreeDirs=emptyList();incrementalReady=false;incrementalPoint=null
+        val old=staging;staging=null;restoredEntries=emptyList();restorePlan=null;restoreSummary="";stagingIncremental=false;restoredTreeDirs=emptyList();restoredTreeMime=emptyMap();safeSettingsMetadata=emptyMap();incrementalReady=false;incrementalPoint=null
         return old
     }
 
@@ -233,14 +239,19 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         if (active || installPending) { password.fill('\u0000'); return }
         val old=invalidateRestore()
         work("복호화·무결성 검증") {
+            val pendingRoot=File(getApplication<Application>().cacheDir,"relay-restore-${UUID.randomUUID()}")
             try {
             val next = withContext(Dispatchers.IO) {
                 old?.deleteRecursively()
-                val root = File(getApplication<Application>().cacheDir, "relay-restore-${UUID.randomUUID()}")
+                val root = pendingRoot
                 check(root.mkdir())
                 try {
                     val capacity = (root.usableSpace - 32L*1024*1024).coerceAtLeast(0)
-                    val records = resolver.openInputStream(uri)?.use { PortableBackup.restore(it, password, root, capacity) }
+                    val ioContext=currentCoroutineContext()
+                    val records = resolver.openInputStream(uri)?.use { raw -> PortableBackup.restore(object:java.io.FilterInputStream(raw){
+                        override fun read():Int{ioContext.ensureActive();return super.read()}
+                        override fun read(b:ByteArray,off:Int,len:Int):Int{ioContext.ensureActive();return super.read(b,off,len)}
+                    }, password, root, capacity) }
                         ?: throw IOException("백업 파일 열기 실패")
                     require(records.any { it.path == "manifest.json" }) { "Relay 환경 매니페스트가 없습니다." }
                     require(File(root, "manifest.json").length() in 1..8_000_000)
@@ -274,18 +285,36 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         android.os.Build.SUPPORTED_ABIS.toSet(), installed), root.usableSpace,
                         records.filter { it.path.startsWith("files/") }.sumOf { it.length })
                     val treeIndex = File(root,"tree-index.json")
-                    val dirs = if(treeIndex.isFile){
+                    val treeResult = if(treeIndex.isFile){
                         require(treeIndex.length() in 1..32_000_000)
                         val t=JSONObject(treeIndex.readText());require(t.getInt("schema")==1 && t.getString("scope")=="user-selected-saf-tree")
                         val arr=t.getJSONArray("directories")
-                        val paths=(0 until arr.length()).map{arr.getJSONObject(it).getString("path")}
-                        require(paths.distinctBy(SafTreePolicy::collisionKey).size==paths.size)
-                        require(paths.all{p->(p=="files/tree"||p.startsWith("files/tree/"))&&SafTreePolicy.validPath(p)&&p.split('/').all(SafTreePolicy::safeName)})
-                        val fs=t.getJSONArray("files");val declared=(0 until fs.length()).associate{j->val item=fs.getJSONObject(j);item.getString("path") to item.getLong("size")}
-                        require(declared.size==fs.length() && declared==records.filter{it.path.startsWith("files/tree/")}.associate{it.path to it.length})
-                        paths.map{it.removePrefix("files/")}
-                    } else emptyList()
-                    Triple(root, records, plan to dirs)
+                        val directories=(0 until arr.length()).map{ k ->
+                            val row=arr.getJSONObject(k)
+                            TreeRestoreDirectory(row.getString("path"), if(row.isNull("observedEmpty")) null else row.getBoolean("observedEmpty"))
+                        }
+                        val fs=t.getJSONArray("files")
+                        val declared=(0 until fs.length()).map{ k ->
+                            val row=fs.getJSONObject(k)
+                            TreeRestoreFile(row.getString("path"),row.getLong("size"),row.getString("mime"))
+                        }
+                        TreeRestoreManifest.validate(declared,directories,records)
+                        directories.map{it.path.removePrefix("files/")} to declared.associate{it.path to it.mime}
+                    } else {
+                        require(records.none { it.path=="files/tree" || it.path.startsWith("files/tree/") }) {"선택 폴더 매니페스트 누락"}
+                        emptyList<String>() to emptyMap<String,String>()
+                    }
+                    val settingsMeta=if(manifest.optString("scope")=="explicitly-selected-local-user"){
+                        val env=File(root,"environment.json")
+                        if(env.isFile && env.length() in 1..8_000_000 && records.any{it.path=="environment.json"}) runCatching {
+                            val e=JSONObject(env.readText())
+                            if(e.optString("scope")!="local-current-user") emptyMap<String,String>()
+                            else listOf("fontScale","accelerometerRotation").mapNotNull{k ->
+                                (e.opt(k) as? String)?.takeIf{it.length<=32}?.let{k to it}
+                            }.toMap()
+                        }.getOrDefault(emptyMap()) else emptyMap()
+                    }else emptyMap()
+                    Triple(root, records, plan to Triple(treeResult.first,treeResult.second,settingsMeta))
                 } catch (e: Exception) { root.deleteRecursively(); throw e }
                 finally { password.fill('\u0000') }
             }
@@ -294,13 +323,18 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             stagingIncremental = false
             restoredEntries = next.second
             restorePlan = next.third.first
-            restoredTreeDirs=next.third.second
+            restoredTreeDirs=next.third.second.first
+            restoredTreeMime=next.third.second.second
+            safeSettingsMetadata=next.third.second.third
             val docs = restoredEntries.count { it.path.startsWith("files/") }
             val apk = restoredEntries.count { it.path.startsWith("apps/") && it.path.endsWith(".apk") }
             stage = "복원 계획 대기"
             restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 ${docs}개, APK ${apk}개. 호환 APK는 개별 승인 후 설치 요청 가능합니다. 앱 데이터·설정 자동 적용은 미지원입니다."
             status = "원본이나 대상 기기의 데이터를 변경하지 않았습니다."
-            } finally { password.fill('\u0000') }
+            } finally {
+                password.fill('\u0000')
+                if(staging!=pendingRoot) withContext(NonCancellable+Dispatchers.IO){pendingRoot.deleteRecursively()}
+            }
         }
     }
 
@@ -308,19 +342,17 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         require(!installPending)
         val input = staging ?: throw IOException("검증된 백업이 없습니다.")
         val expected = restoredEntries.filter { it.path.startsWith("files/") }
-        val (ok, failed, cleanupFailed) = withContext(Dispatchers.IO) {
+        val (ok, failed, cleanupFailed, directoryCount) = withContext(Dispatchers.IO) {
             val ctx=currentCoroutineContext()
             ctx.ensureActive()
-            require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
-            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            val dir = DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR,
-                "Relay-Restore-${UUID.randomUUID()}") ?: throw IOException("새 폴더 생성 실패")
+            val destination=SafRestoreDestination(getApplication<Application>(),tree)
+            val dir=destination.create(destination.root,DocumentsContract.Document.MIME_TYPE_DIR,"Relay-Restore-${UUID.randomUUID()}",rootFolder=true)
             val createdFolders=mutableMapOf("" to dir)
             fun ensureFolder(relative:String):Uri {
                 if(relative.isEmpty())return dir
                 createdFolders[relative]?.let{return it}
                 val name=relative.substringAfterLast('/');require(SafTreePolicy.safeName(name))
-                val folder=DocumentsContract.createDocument(resolver,ensureFolder(relative.substringBeforeLast('/',"")),DocumentsContract.Document.MIME_TYPE_DIR,name)?:error("하위 폴더 생성 실패")
+                val folder=destination.create(ensureFolder(relative.substringBeforeLast('/',"")),DocumentsContract.Document.MIME_TYPE_DIR,name)
                 createdFolders[relative]=folder;return folder
             }
             for(relative in restoredTreeDirs.sortedBy{it.count{c->c=='/'}}){ctx.ensureActive();ensureFolder(relative)}
@@ -331,15 +363,15 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                 ctx.ensureActive()
                 var created:Uri?=null
                 fun cleanIncomplete() {
-                    created?.let { doc -> if (!runCatching { DocumentsContract.deleteDocument(resolver,doc) }.getOrDefault(false)) cleanup++ }
+                    created?.let { doc -> if (!destination.deleteIncomplete(doc)) cleanup++ }
                 }
                 try {
                     val source = File(input, entry.path)
                     val relative=entry.path.removePrefix("files/");val folder=relative.substringBeforeLast('/',"")
                     val originalName = if (stagingIncremental || folder.isNotEmpty()) source.name else source.name.replaceFirst(Regex("^[0-9]+-"),"")
-                    val name = BackupFileSelection.validate(originalName)
-                    val out = DocumentsContract.createDocument(resolver, ensureFolder(folder), java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
-                        ?: throw IOException("파일 생성 실패")
+                    val knownTreeMime=restoredTreeMime[entry.path]
+                    val name = if(knownTreeMime!=null){require(SafTreePolicy.safeFile(originalName,knownTreeMime));originalName}else BackupFileSelection.validate(originalName)
+                    val out = destination.create(ensureFolder(folder), knownTreeMime ?: java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream",name)
                     created=out
                     resolver.openOutputStream(out, "w")?.use { dest -> source.inputStream().use { from ->
                         val buf=ByteArray(128 * 1024)
@@ -356,7 +388,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         }
                     } ?: throw IOException("복원 파일 읽기 실패")
                     val actual = hash.digest().joinToString("") { "%02x".format(it) }
-                    check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length)
+                    check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length && destination.matchesCreated(out))
                     created=null
                     verified++
                 } catch (e:CancellationException) {
@@ -364,10 +396,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     throw e
                 } catch (_: Exception) { failures++;cleanIncomplete() }
             }
-            Triple(verified, failures,cleanup)
+            listOf(verified, failures,cleanup,createdFolders.size-1)
         }
         stage = if (failed == 0) "파일 복원 완료" else "부분 복원"
-        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개 (미완성 파일 정리 실패 $cleanupFailed 건). 기존 파일은 변경하지 않았습니다."
+        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개 (미완성 파일 정리 실패 $cleanupFailed 건). 하위 폴더 ${directoryCount}개 확인. 수정 시각 복원은 지원되지 않습니다. 기존 파일은 변경하지 않았습니다."
     }
 
     var chain by mutableStateOf<List<Uri>>(emptyList()); private set
@@ -495,7 +527,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
         RelayTag(model.stage, model.backupVerified)
         Text(model.status, style = MaterialTheme.typography.bodySmall)
-        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원" || model.stage=="선택 폴더 분석") TextButton(model::cancel) { Text("작업 중단") } }
+        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원" || model.stage=="선택 폴더 분석" || model.stage=="복호화·무결성 검증") TextButton(model::cancel) { Text("작업 중단") } }
         HorizontalDivider()
         Text("1. 백업 유형 및 수집 대상", style = MaterialTheme.typography.titleMedium)
         BackupMode.entries.forEach { type -> Row { RadioButton(model.mode==type,{model.chooseMode(type)},enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp)) } }
@@ -548,6 +580,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
             OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }
         }
+        SafeSettingRestorePanel(model.safeSettingsMetadata,model.active || model.installPending || drive.active || relay.busy)
         ScheduledBackupPanel()
         IncrementalBackupPanel(model,drive.active || relay.busy || model.installPending)
         RemoteBackupPanel(relay, model.active || drive.active || model.installPending)

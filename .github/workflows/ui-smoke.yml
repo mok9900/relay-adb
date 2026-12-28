@@ -84,14 +84,15 @@ jobs:
           ep=$!
           printf 'RELAY_EMU_PID=%s\n' "$ep" >> "$GITHUB_ENV"
       - name: Compile debug build
-        run: ./gradlew :app:assembleDebug
+        run: ./gradlew :app:assembleDebug -PrelayQaFixtures=true
       - name: Verify app and capture screenshots
         run: |
           timeout 300 bash -c 'until [[ "$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do kill -0 "$RELAY_EMU_PID" || { cat ui-evidence/boot.log; exit 12; }; sleep 4; done'
           bash qa/ui-smoke.sh
       - name: Instrumented fixture backup and restore
+        id: fixture
         run: |
-          ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.relayExportFixture=1
+          ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest -PrelayQaFixtures=true -Pandroid.testInstrumentationRunnerArguments.relayExportFixture=1
           mapfile -t fixtures < <(adb -s emulator-5562 shell ls /sdcard/Download/RelayTestFixtures | tr -d '\r' | grep -E '^relay-fixture-[a-f0-9-]+\.relayenv$')
           test "${#fixtures[@]}" -eq 1
           adb -s emulator-5562 pull "/sdcard/Download/RelayTestFixtures/${fixtures[0]}" ui-evidence/relay-fixture.relayenv
@@ -114,7 +115,38 @@ jobs:
               assert (stage/"files/0-fixture.txt").read_bytes()==b"Relay-ADB isolated emulator fixture only\n"
               print(json.dumps({"hostCrossRead":True,"files":report["files"],"envelope":report["version"]}))
           PY
+      - name: Restore verified synthetic package through real host ADB
+        if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
+        run: |
+          test "$(adb -s emulator-5562 shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          PYTHONPATH=companion python3 - <<'PY' | tee ui-evidence/host-adb-restore.json
+          from relay_restore import AdbTarget, plan, apply
+          from pathlib import Path
+          import json, tempfile
+          package=Path("ui-evidence/relay-fixture.relayenv")
+          target=AdbTarget("emulator-5562")
+          label="ci-synthetic"
+          with tempfile.TemporaryDirectory() as tmp:
+              preview=plan(package,"synthetic-fixture-only",2*1024**3,target,label)
+              assert preview["capacityOk"] and preview["selected"],preview
+              report=apply(package,"synthetic-fixture-only",2*1024**3,Path(tmp),target,label,preview,confirmed=True)
+              assert report["status"]=="verified-files-only" and report["verified"]==report["planned"] and report["verified"]>0,report
+              print(json.dumps(report))
+          PY
+      - name: Exercise scheduled backup with system SAF consent
+        if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
+        run: |
+          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.ScheduledBackupAndroidTest -e relayScheduleFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/scheduled-backup-device.txt
+          grep -Fq 'OK (1 test)' ui-evidence/scheduled-backup-device.txt
+          ! grep -Fq 'AssumptionViolatedException' ui-evidence/scheduled-backup-device.txt
+      - name: Exercise allowlisted settings with Android special-access consent
+        if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
+        run: |
+          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.SafeSettingsAndroidTest -e relaySettingsFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/settings-restore-device.txt
+          grep -Fq 'OK (1 test)' ui-evidence/settings-restore-device.txt
+          ! grep -Fq 'AssumptionViolatedException' ui-evidence/settings-restore-device.txt
       - name: Verify actual Android APK installation (isolated synthetic fixture)
+        if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
         run: bash qa/backup-install-smoke.sh
       - name: Exercise native snapshot console (disposable emulator)
         if: always()
