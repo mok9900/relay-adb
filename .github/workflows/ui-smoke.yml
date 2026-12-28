@@ -92,24 +92,7 @@ jobs:
       - name: Instrumented fixture backup and restore
         run: |
           ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.relayExportFixture=1
-          mapfile -t fixtures < <(adb -s emulator-5562 shell ls /sdcard/Download/RelayTestFixtures | tr -d '\r' | grep -E '^relay-fixture-[a-f0-9-]+\.relayenv
-          cp -r app/build/outputs/androidTest-results/connected ui-evidence/androidTest-results
-          python3 qa/report_tests.py ui-evidence/androidTest-results | tee ui-evidence/instrumentation-summary.json
-      - name: Verify actual Android APK installation (isolated synthetic fixture)
-        run: bash qa/backup-install-smoke.sh
-      - name: Exercise native snapshot console (disposable emulator)
-        if: always()
-        run: |
-          python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only > ui-evidence/snapshot-list.json || echo "AVD listing not verified" > ui-evidence/snapshot-status.txt
-          if test ! -f ui-evidence/snapshot-status.txt; then
-            python3 companion/relay_snapshot.py snapshot-save --serial emulator-5562 --label after-fixture --confirm-local-snapshot > ui-evidence/snapshot-save.json || echo "Snapshot save not verified" > ui-evidence/snapshot-status.txt
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: relay-ui-evidence
-          path: ui-evidence
-)
+          mapfile -t fixtures < <(adb -s emulator-5562 shell ls /sdcard/Download/RelayTestFixtures | tr -d '\r' | grep -E '^relay-fixture-[a-f0-9-]+\.relayenv$')
           test "${#fixtures[@]}" -eq 1
           adb -s emulator-5562 pull "/sdcard/Download/RelayTestFixtures/${fixtures[0]}" ui-evidence/relay-fixture.relayenv
           python3 -c 'from pathlib import Path; p=Path("ui-evidence/relay-fixture.relayenv"); f=p.open("rb"); h=f.read(8); assert p.stat().st_size > 1048576 and h[:6]==b"RLYBKP" and h[6] in (1,2)'
@@ -119,6 +102,7 @@ jobs:
       - name: Verify actual Android APK installation (isolated synthetic fixture)
         run: bash qa/backup-install-smoke.sh
       - name: Exercise native snapshot console (disposable emulator)
+        if: always()
         run: |
           python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only > ui-evidence/snapshot-list.json || echo "AVD listing not verified" > ui-evidence/snapshot-status.txt
           if test ! -f ui-evidence/snapshot-status.txt; then
