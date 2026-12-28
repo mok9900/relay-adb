@@ -43,6 +43,39 @@ class ScheduledBackupAndroidTest {
         pickerNodes().joinToString(" | "){ n->
             listOf(n.className,n.viewIdResourceName,n.text,n.contentDescription,"clickable="+n.isClickable).joinToString("/")
         }.take(5000)
+    // API30 DocumentsUI can expose its RecyclerView document row as non-clickable even
+    // though ordinary physical taps work. Only tap the verified fixture title inside
+    // the current DocumentsUI item_root; never use the preview icon or a fixed point.
+    private fun tapFixtureTitle(label:String,candidate:AccessibilityNodeInfo):Boolean {
+        if(label !in setOf(ScheduledFixtureProvider.FIXTURE,"QA Source","QA Destination"))return false
+        if(candidate.text?.toString()!=label || candidate.viewIdResourceName!="android:id/title" ||
+            !candidate.isVisibleToUser || !candidate.isEnabled)return false
+        val pkg=candidate.packageName?.toString()
+        if(pkg!="com.android.documentsui" && pkg!="com.google.android.documentsui")return false
+        var item:AccessibilityNodeInfo?=candidate.parent
+        while(item!=null && item.viewIdResourceName!=pkg+":id/item_root")item=item.parent
+        if(item==null || item.packageName?.toString()!=pkg || !item.isVisibleToUser || !item.isEnabled)return false
+        val root=automation.rootInActiveWindow ?: return false
+        if(root.packageName?.toString()!=pkg)return false
+        val titleBounds=android.graphics.Rect().also(candidate::getBoundsInScreen)
+        val itemBounds=android.graphics.Rect().also(item::getBoundsInScreen)
+        val windowBounds=android.graphics.Rect().also(root::getBoundsInScreen)
+        if(titleBounds.isEmpty || itemBounds.isEmpty || windowBounds.isEmpty)return false
+        val x=titleBounds.centerX();val y=titleBounds.centerY()
+        val metrics=ctx.resources.displayMetrics
+        if(!titleBounds.contains(x,y)||!itemBounds.contains(x,y)||!windowBounds.contains(x,y)||
+            x !in 0 until metrics.widthPixels||y !in 0 until metrics.heightPixels)return false
+        val start=SystemClock.uptimeMillis()
+        val down=android.view.MotionEvent.obtain(start,start,android.view.MotionEvent.ACTION_DOWN,x.toFloat(),y.toFloat(),0)
+        val up=android.view.MotionEvent.obtain(start,start,android.view.MotionEvent.ACTION_UP,x.toFloat(),y.toFloat(),0)
+        try {
+            down.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+            up.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+            val pressed=automation.injectInputEvent(down,true)
+            val released=automation.injectInputEvent(up,true)
+            return pressed&&released
+        } finally { down.recycle();up.recycle() }
+    }
     private fun clickNow(label:String):Boolean{
         for(candidate in matching(label)){
             var node:AccessibilityNodeInfo?=candidate
@@ -51,6 +84,7 @@ class ScheduledBackupAndroidTest {
                 if(current.isClickable && current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK))return true
                 node=current.parent
             }
+            if(tapFixtureTitle(label,candidate))return true
         }
         return false
     }

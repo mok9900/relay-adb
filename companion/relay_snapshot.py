@@ -16,7 +16,7 @@ LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}")
 # Fail closed on ambiguous console output rather than guessing that a name is free.
 HEADER = re.compile(r"ID\s+TAG\s+VM SIZE\s+DATE\s+VM CLOCK", re.I)
 ROW = re.compile(r"\s*(\S+)\s+(.*?)\s+(\d+(?:\.\d+)?\s*[KMGT]?B?)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s*", re.I)
-EMPTY = re.compile(r"(?:No snapshots(?: available| found| present)?\.?|No snapshot available\.?|There are no snapshots\.?|File .+ contains no snapshots yet\.)", re.I)
+EMPTY = re.compile(r"(?:No snapshots(?: available| found| present)?\.?|No snapshot available\.?|There are no snapshots\.?|There is no snapshot available\.?|File .+ contains no snapshots yet\.)", re.I)
 
 def _console_payload(stdout):
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]

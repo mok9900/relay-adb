@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
@@ -30,7 +32,7 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
-internal enum class BackupMode(val title:String) { QUICK("빠른 환경 백업"), APPLICATION("앱 APK 백업"), CUSTOM("사용자 선택 백업"), MIGRATION("에뮬레이터 이전용") }
+internal enum class BackupMode(val title:String) { QUICK("빠른 환경 백업"), APPLICATION("앱 APK 백업"), FULL_ACCESSIBLE("승인 범위 전체 백업"), CUSTOM("사용자 선택 백업"), MIGRATION("에뮬레이터 이전용") }
 
 internal data class SelectedBackupFile(val uri: Uri, val name: String, val bytes: Long, val mime: String)
 
@@ -130,6 +132,12 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         stage = "대기"
         status = "현재 사용자에서 조회 가능한 앱 ${found.apps.size}개. 앱 내부 데이터는 수집하지 않습니다."
     }
+    fun chooseAllReadableApps() {
+        if(active || mode!=BackupMode.FULL_ACCESSIBLE)return
+        val found=inventory?:return
+        selectedApps=found.apps.filter{it.installed && !it.system && it.apkComplete}.map{it.packageName}.toSet()
+        status="현재 사용자에서 확인된 읽기 가능한 사용자 앱 ${selectedApps.size}개 선택. 저장 전 범위를 다시 승인하세요."
+    }
     fun chooseApp(id: String, checked: Boolean) {
         if (!active) selectedApps = if (checked) selectedApps + id else selectedApps - id
     }
@@ -173,6 +181,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     require(uri.scheme == "content")
                     val device = DeviceEnvironmentScanner.scan(getApplication<Application>())
                     val export = engine.prepare(packages)
+                    val fullInventory = if(chosenMode==BackupMode.FULL_ACCESSIBLE) engine.scan() else scanned ?: if(chosenMode==BackupMode.QUICK || chosenMode==BackupMode.MIGRATION) engine.scan() else null
+                    val eligibleFullApps=if(chosenMode==BackupMode.FULL_ACCESSIBLE) requireNotNull(fullInventory).apps.filter{it.installed && !it.system && it.apkComplete}.map{it.packageName}.toSet() else packages
                     val meta = JSONObject().apply {
                         put("format", 1); put("schema", 1); put("restoreEngine",1); put("migration",0); put("backupId", UUID.randomUUID().toString())
                         put("sourceAppVersion", BuildConfig.VERSION_NAME); put("backupType",chosenMode.name)
@@ -181,6 +191,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         put("appPrivateData", "excluded")
                         put("credentials", "excluded")
                         put("explicitFileSelection", JSONObject().put("requested", cut.size+selectionExclusions).put("included",cut.size).put("excluded",selectionExclusions))
+                        if(chosenMode==BackupMode.FULL_ACCESSIBLE) put("fullScope",JSONObject().put("scope","current user, selected SAF files/folders; non-system readable APKs").put("visibleApps",requireNotNull(fullInventory).apps.size).put("eligibleApks",eligibleFullApps.size).put("selectedApks",packages.size).put("notSelectedOrUnavailable",requireNotNull(fullInventory).apps.count{it.packageName !in packages}))
                         put("files", JSONArray(cut.mapIndexed { index, f -> JSONObject().put("path", "files/$index-${f.name}").put("length", f.bytes).put("mime", f.mime) }))
                     }
                     fun json(path: String, value: String): PortableBackup.Source {
@@ -192,7 +203,6 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         json("environment.json", device.toJson().toString()),
                         json("apps-index.json", export.indexJson().toString())
                     )
-                    val fullInventory = scanned ?: if(chosenMode==BackupMode.QUICK || chosenMode==BackupMode.MIGRATION) engine.scan() else null
                     if (fullInventory != null) sources += json("local-inventory.json", fullInventory.toJson().toString())
                     if(tree!=null){sources+=json("tree-index.json",tree.manifestJson().toString());sources.addAll(tree.sources())}
                     sources += json("relay-appearance.json", JSONObject().put("theme", getApplication<Application>().getSharedPreferences("appearance",android.content.Context.MODE_PRIVATE).getString("theme","SYSTEM")).toString())
@@ -228,7 +238,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         }, password, total)
                     } ?: throw IOException("저장 후 다시 읽기 실패")
                     check(saved == checked) { "저장 후 무결성 불일치" }
-                    val partial = export.apps.size!=packages.size || export.icons.size!=export.apps.size || tree?.skips?.isNotEmpty()==true || selectionExclusions>0
+                    val partial = export.apps.size!=packages.size || export.icons.size!=export.apps.size || tree?.skips?.isNotEmpty()==true || selectionExclusions>0 || (chosenMode==BackupMode.FULL_ACCESSIBLE && eligibleFullApps!=packages)
                     journal.update(id,if(partial) BackupJobState.PARTIALLY_COMPLETED else BackupJobState.COMPLETED,total)
                     "${checked.size}개 항목 · $total 바이트 검증, 파일 ${cut.size}/${cut.size+selectionExclusions} · 앱 APK ${export.apps.size}/${packages.size} · 아이콘 ${export.icons.size}/${export.apps.size} · 폴더 제외 ${tree?.skips?.size?:0}건" to partial
                     } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
@@ -528,14 +538,14 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("백업 및 마이그레이션", style = MaterialTheme.typography.titleLarge)
         Text("현재 Relay-ADB가 설치된 기기 · 사용자 선택 파일 및 APK", style = MaterialTheme.typography.bodyMedium)
-        Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
+        Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 기본 OFF이며 아래에서 실제 활성화 상태를 확인할 수 있습니다.")
         RelayTag(model.stage, model.backupVerified)
         Text(model.status, style = MaterialTheme.typography.bodySmall)
         if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원" || model.stage=="선택 폴더 분석" || model.stage=="복호화·무결성 검증") TextButton(model::cancel) { Text("작업 중단") } }
         HorizontalDivider()
         Text("1. 백업 유형 및 수집 대상", style = MaterialTheme.typography.titleMedium)
-        BackupMode.entries.forEach { type -> Row { RadioButton(model.mode==type,{model.chooseMode(type)},enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp)) } }
-        Text("빠른 백업은 환경·앱 목록 및 선택 파일, 앱 백업은 선택 APK, 이전용/사용자 선택 백업은 선택 파일과 APK를 포함합니다. 전체 공유 저장소 자동 수집과 앱 비공개 데이터는 미지원입니다.",style=MaterialTheme.typography.bodySmall)
+        BackupMode.entries.forEach { type -> Row(Modifier.fillMaxWidth().selectable(selected=model.mode==type,onClick={model.chooseMode(type)},enabled=!model.active,role=Role.RadioButton)) { RadioButton(model.mode==type,null,enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp,bottom=12.dp)) } }
+        Text("빠른 백업은 환경·앱 목록 및 선택 파일, 앱 백업은 선택 APK, 이전용/사용자 선택 백업은 선택 파일과 APK를 포함합니다. 승인 범위 전체 백업에서는 현재 사용자의 읽기 가능한 사용자 APK 전체를 명시적으로 선택하고 승인한 폴더만 수집합니다. 전체 공유 저장소 강제 수집과 앱 비공개 데이터는 미지원입니다.",style=MaterialTheme.typography.bodySmall)
         OutlinedButton({ selectFiles.launch(arrayOf("image/*","video/*","audio/*","application/*","text/*")) }, enabled = !model.active && model.mode!=BackupMode.APPLICATION) { Text("파일 직접 선택") }
         Text("파일 ${model.files.size}개 · ${model.files.sumOf { it.bytes }} B")
         OutlinedButton({selectTree.launch(null)},enabled=!model.active && model.mode!=BackupMode.APPLICATION){Text("폴더 전체 선택 및 범위 분석")}
@@ -544,12 +554,13 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         OutlinedButton(model::scan, enabled = !model.active) { Text("설치 앱 분석") }
         model.inventory?.let { inv ->
             Text("조회 앱 ${inv.apps.size}개 · 선택 ${model.selectedApps.size}개 · APK ${inv.apps.filter{it.packageName in model.selectedApps}.sumOf{it.apkBytes}} B")
+            if(model.mode==BackupMode.FULL_ACCESSIBLE) OutlinedButton(model::chooseAllReadableApps,enabled=!model.active){Text("현재 사용자 읽기 가능한 앱 전체 선택")}
             OutlinedTextField(query, { query = it }, label = { Text("앱 이름 / 패키지 검색") }, modifier = Modifier.fillMaxWidth())
             val visibleApps = remember(inv,query){inv.apps.filter { it.label.contains(query,true)||it.packageName.contains(query,true) }}
             LazyColumn(Modifier.fillMaxWidth().height(320.dp)) { items(visibleApps,key={it.packageName}) { app ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     BackupAppIcon(app.packageName)
-                    Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
+                    Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"} · Android 백업 플래그 ${app.androidAllowBackup?.let{if(it)"허용 표시" else "비허용 표시"}?:"미확인"}", style = MaterialTheme.typography.labelSmall) }
                     Checkbox(app.packageName in model.selectedApps, { model.chooseApp(app.packageName, it) }, enabled = !model.active && model.mode!=BackupMode.QUICK && app.apkComplete && !app.system)
                 }
             }
@@ -560,7 +571,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("2. 암호화 및 저장", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(password, { password = it }, label = { Text("복구 암호") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = !model.active, modifier = Modifier.fillMaxWidth())
         Text("복구 암호를 잊으면 복원할 수 없습니다. Android 파일 선택기에서 지원되는 저장소(Google Drive 포함)로 보낼 수 있습니다. 직접 Drive API 연결은 별도 OAuth 설정이 필요합니다.")
-        Button({ confirm = true }, enabled = !model.active && password.length >= 12 && (model.mode!=BackupMode.APPLICATION || model.selectedApps.isNotEmpty()), modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
+        Button({ confirm = true }, enabled = !model.active && password.length >= 12 && (model.mode!=BackupMode.APPLICATION || model.selectedApps.isNotEmpty()) && (model.mode!=BackupMode.FULL_ACCESSIBLE || model.inventory!=null), modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("백업 범위 확인") },
             text = { Text("현재 기기, ${model.mode.title}, 파일 ${if(model.mode==BackupMode.APPLICATION)0 else model.files.size}개, 사용자 앱 APK ${if(model.mode==BackupMode.QUICK)0 else model.selectedApps.size}개 및 선택 폴더 ${if(model.mode==BackupMode.APPLICATION)0 else model.treeScan?.files?.size?:0}개 파일, 환경 정보, 조회한 앱 목록. 계정·인증 정보가 포함된 파일을 선택하지 않았는지 확인하세요. 선택한 저장소로 암호화하여 저장합니다.") },
             confirmButton = { TextButton({ confirm = false; save.launch("Relay-${UUID.randomUUID()}.relayenv") }) { Text("저장 위치 선택") } },

@@ -81,4 +81,6 @@ class SnapshotTests(unittest.TestCase):
         for bad in ("KO: failure","OK","unexpected output\nOK", "ID TAG VM SIZE DATE VM CLOCK\nmalformed\nOK"):
             with self.assertRaises(RuntimeError):parse_snapshot_list(bad)
         self.assertEqual(parse_snapshot_list("No snapshots available.\nOK"),[])
+        # Exact empty-list wording observed from running API30 emulator, run 52230958079.
+        self.assertEqual(parse_snapshot_list("There is no snapshot available.\nOK"),[])
 if __name__=="__main__": unittest.main()

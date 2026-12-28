@@ -179,6 +179,23 @@ jobs:
           fi
           if test ! -f ui-evidence/snapshot-status.txt; then
             python3 companion/relay_snapshot.py snapshot-save --serial emulator-5562 --label after-fixture --confirm-local-snapshot "${route[@]}" > ui-evidence/snapshot-save.json || echo "Snapshot save not verified; no retry after uncertain write" > ui-evidence/snapshot-status.txt
+            adb -s emulator-5562 emu avd snapshot list > ui-evidence/snapshot-after-save-raw.txt 2>&1 || true
+            sed -E 's/[A-Za-z0-9_+\/=\-]{48,}/[redacted]/g' ui-evidence/snapshot-after-save-raw.txt | head -30
+          fi
+          if test ! -f ui-evidence/snapshot-status.txt && test "${#route[@]}" = 0; then
+            name="$(jq -er '.snapshotName | select(test("^relay-[A-Za-z0-9_-]{1,80}$"))' ui-evidence/snapshot-save.json)"
+            # Only this disposable AVD; verify real snapshot load reverts a newly-created synthetic marker.
+            marker=/sdcard/Download/RelaySnapshotAfterMarker.txt
+            retained=/sdcard/Download/RelayRestore-ci-synthetic/0-fixture.txt
+            before="$(adb -s emulator-5562 shell sha256sum "$retained" | cut -d' ' -f1)"
+            if test "${#before}" = 64 && adb -s emulator-5562 shell "test ! -e '$marker' && printf relay-after-snapshot > '$marker'" && adb -s emulator-5562 shell test -f "$marker"; then
+              if timeout 180 adb -s emulator-5562 emu avd snapshot load "$name" > ui-evidence/snapshot-load.txt 2>&1 && grep -Fxq OK ui-evidence/snapshot-load.txt &&
+                 timeout 180 adb -s emulator-5562 wait-for-device &&
+                 adb -s emulator-5562 shell test ! -e "$marker" &&
+                 test "$before" = "$(adb -s emulator-5562 shell sha256sum "$retained" | cut -d' ' -f1)"; then
+                printf '%s\n' 'PASS: actual named snapshot restored synthetic file state and removed only post-save fixture marker' > ui-evidence/snapshot-load-result.txt
+              else echo "Snapshot load/read-back not verified" > ui-evidence/snapshot-load-result.txt; fi
+            else echo "Snapshot marker setup not verified" > ui-evidence/snapshot-load-result.txt; fi
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
