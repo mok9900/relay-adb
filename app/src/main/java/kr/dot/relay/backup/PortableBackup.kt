@@ -23,6 +23,7 @@ object PortableBackup {
     private const val CHUNK = 256 * 1024
     private const val TAG = 16
     private const val MAX_ENTRIES = 100_000
+    private const val MAX_PATH_CHARACTERS = 8_000_000
     private const val ITERATIONS = 600_000
     private val random = SecureRandom()
 
@@ -114,7 +115,8 @@ object PortableBackup {
 
     private fun validatePath(path: String): String {
         require(path.length in 1..1024 && path.none { it.code < 32 || it == '\\' || it == ':' || it == '\u007f' })
-        require(path.split('/').all { it.isNotEmpty() && it != "." && it != ".." })
+        val components = path.split('/')
+        require(components.size <= 32 && components.all { it.isNotEmpty() && it != "." && it != ".." })
         return path
     }
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -137,7 +139,12 @@ object PortableBackup {
     fun write(out: OutputStream, password: CharArray, sources: List<Source>): List<Entry> {
         require(sources.size <= MAX_ENTRIES)
         val names = HashSet<String>()
-        sources.forEach { require(names.add(validatePath(it.path)) && it.length >= 0) }
+        var pathCharacters = 0L
+        sources.forEach {
+            require(names.add(validatePath(it.path)) && it.length >= 0)
+            pathCharacters += it.path.length
+            require(pathCharacters <= MAX_PATH_CHARACTERS) { "Metadata size limit" }
+        }
         require(names.none { name -> generateSequence(name.substringBeforeLast('/', "")) {
             it.substringBeforeLast('/', "").takeIf(String::isNotEmpty)
         }.any { it.isNotEmpty() && it in names } }) { "File/directory conflict" }
@@ -210,9 +217,12 @@ object PortableBackup {
             val names = HashSet<String>()
             val directories = HashSet<String>()
             var used = 0L
+            var pathCharacters = 0L
             val result = ArrayList<Entry>()
             repeat(count) {
                 val name = validatePath(payload.readUTF())
+                pathCharacters += name.length
+                require(pathCharacters <= MAX_PATH_CHARACTERS) { "Metadata size limit" }
                 require(names.add(name) && name !in directories) { "Entry collision" }
                 var parent = name.substringBeforeLast('/', "")
                 while (parent.isNotEmpty()) {
