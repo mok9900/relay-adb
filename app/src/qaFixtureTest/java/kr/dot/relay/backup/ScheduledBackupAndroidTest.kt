@@ -170,12 +170,11 @@ class ScheduledBackupAndroidTest {
         val authority=ScheduledFixturePicker.EXTERNAL_AUTHORITY
         val initialStatus=ScheduledBackup.isEnabled(ctx)
         assertFalse("Do not modify an existing schedule",initialStatus)
-        // Provision only new synthetic bytes, as the shell of the disposable emulator.
-        // No grantUriPermission, app-op, all-files access, or existing user files involved.
-        val fixtureName="RelayScheduleFixture-"+java.util.UUID.randomUUID()
-        val base="/sdcard/Download/"+fixtureName
-        val creation=shell("test ! -e '$base' && mkdir -p '$base/QA Source' '$base/QA Destination' && printf '%s\\n' 'Relay scheduled synthetic fixture' > '$base/QA Source/relay-fixture.txt' && echo RELAY_FIXTURE_CREATED")
-        assertTrue("Synthetic fixture creation failed: "+creation,creation.contains("RELAY_FIXTURE_CREATED"))
+        // The isolated CI runner creates a fresh synthetic fixture with official adb shell.
+        // The test receives only its opaque validated directory name; all actual URI grants
+        // must still come from the genuine DocumentsUI picker.
+        val fixtureName=requireNotNull(InstrumentationRegistry.getArguments().getString("relayScheduleFixtureName"))
+        require(fixtureName.matches(Regex("RelayScheduleFixture-[a-f0-9-]{36}")))
         val password="scheduled-synthetic-fixture-only".toCharArray()
         var source:android.net.Uri?=null
         var tree:android.net.Uri?=null

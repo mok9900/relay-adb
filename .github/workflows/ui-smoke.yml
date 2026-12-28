@@ -26,8 +26,8 @@ jobs:
       - name: Independently authenticate prior synthetic snapshot evidence
         run: |
           mkdir -p ui-evidence
-          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/18024856462/zip" -o "$RUNNER_TEMP/relay-prior-synthetic.zip"
-          printf '%s  %s\n' d375d138c7de045ccbeec02f3bbf3f32a17091e19d82ffda14b765dd565a48e8 "$RUNNER_TEMP/relay-prior-synthetic.zip" | sha256sum -c -
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/18024978809/zip" -o "$RUNNER_TEMP/relay-prior-synthetic.zip"
+          printf '%s  %s\n' 1194ac7b18bc7393db3501cd6a8f18dd6c71b4fd94ecf7b6f681a759cfef790b "$RUNNER_TEMP/relay-prior-synthetic.zip" | sha256sum -c -
           python3 - "$RUNNER_TEMP/relay-prior-synthetic.zip" <<'PY' | tee ui-evidence/prior-snapshot-verification.txt
           import json,sys,zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
@@ -165,7 +165,13 @@ jobs:
       - name: Exercise scheduled backup with system SAF consent
         if: ${{ !cancelled() && steps.runner.conclusion == 'success' }}
         run: |
-          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.ScheduledBackupAndroidTest -e relayScheduleFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/scheduled-backup-device.txt
+          test "$(adb -s emulator-5562 shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          fixture="RelayScheduleFixture-$(cat /proc/sys/kernel/random/uuid)"
+          base="/sdcard/Download/$fixture"
+          adb -s emulator-5562 shell "test ! -e '$base' && mkdir -p '$base/QA Source' '$base/QA Destination' && printf '%s\n' 'Relay scheduled synthetic fixture' > '$base/QA Source/relay-fixture.txt'"
+          adb -s emulator-5562 shell "test -f '$base/QA Source/relay-fixture.txt' && test -d '$base/QA Destination'"
+          adb -s emulator-5562 shell "sha256sum '$base/QA Source/relay-fixture.txt'" | tee ui-evidence/scheduled-source-sha256.txt
+          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.ScheduledBackupAndroidTest -e relayScheduleFixture 1 -e relayScheduleFixtureName "$fixture" kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/scheduled-backup-device.txt
           grep -Fq 'OK (1 test)' ui-evidence/scheduled-backup-device.txt
           ! grep -Fq 'AssumptionViolatedException' ui-evidence/scheduled-backup-device.txt
       - name: Exercise allowlisted settings with Android special-access consent
