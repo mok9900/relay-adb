@@ -570,12 +570,14 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         HorizontalDivider()
         Text("2. 암호화 및 저장", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(password, { password = it }, label = { Text("복구 암호") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = !model.active, modifier = Modifier.fillMaxWidth())
-        Text("복구 암호를 잊으면 복원할 수 없습니다. Android 파일 선택기에서 지원되는 저장소(Google Drive 포함)로 보낼 수 있습니다. 직접 Drive API 연결은 별도 OAuth 설정이 필요합니다.")
+        Text("이 암호는 백업 만들기, 공유 및 복원에 쓰입니다. 잊으면 복원할 수 없습니다. 저장 위치 선택 시 Drive가 표시되면 바로 저장할 수 있습니다.")
         Button({ confirm = true }, enabled = !model.active && password.length >= 12 && (model.mode!=BackupMode.APPLICATION || model.selectedApps.isNotEmpty()) && (model.mode!=BackupMode.FULL_ACCESSIBLE || model.inventory!=null), modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("백업 범위 확인") },
             text = { Text("현재 기기, ${model.mode.title}, 파일 ${if(model.mode==BackupMode.APPLICATION)0 else model.files.size}개, 사용자 앱 APK ${if(model.mode==BackupMode.QUICK)0 else model.selectedApps.size}개 및 선택 폴더 ${if(model.mode==BackupMode.APPLICATION)0 else model.treeScan?.files?.size?:0}개 파일, 환경 정보, 조회한 앱 목록. 계정·인증 정보가 포함된 파일을 선택하지 않았는지 확인하세요. 선택한 저장소로 암호화하여 저장합니다.") },
             confirmButton = { TextButton({ confirm = false; save.launch("Relay-${UUID.randomUUID()}.relayenv") }) { Text("저장 위치 선택") } },
             dismissButton = { TextButton({ confirm = false }) { Text("취소") } })
+        HorizontalDivider()
+        BackupSharePanel(password, { password = "" }, model.active || model.installPending || drive.active)
         HorizontalDivider()
         Text("3. 복원", style = MaterialTheme.typography.titleMedium)
         OutlinedButton({ open.launch(arrayOf("*/*")) }, enabled = !model.active && !model.installPending && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("백업 열기 및 전체 검증") }

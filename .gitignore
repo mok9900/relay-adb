@@ -10,3 +10,8 @@ local.properties
 *.pem
 .env
 __pycache__/
+
+*.pfx
+*.pkcs12
+*.key
+*.p12.b64
