@@ -49,25 +49,25 @@ object AdbSharedFileSync {
     /**
      * Caller's trusted ADB session must resolve and stat the selected file immediately before
      * opening sync:. Do not use shell aliases or recursive discovery. Returned stream requires
-     * exact expected byte count AND a complete DONE response before EOF. closeAction should close
+     * exact expected byte count AND a complete DONE response before EOF. onClose should close
      * the actual ADB stream even on error; it runs once on close. On error discard partial output.
      */
-    fun open(
+    fun openReceive(
         input: InputStream, commands: OutputStream, canonicalPath: String, userId: Int,
-        declaredBytes: Long, closeAction: () -> Unit = { try { input.close() } finally { commands.close() } }
+        declaredBytes: Long, onClose: () -> Unit = { try { input.close() } finally { commands.close() } }
     ): InputStream {
-        SharedFilePathPolicy.requireAllowed(canonicalPath, userId)
-        require(declaredBytes >= 0)
-        val path = canonicalPath.toByteArray(Charsets.UTF_8)
         try {
+            SharedFilePathPolicy.requireAllowed(canonicalPath, userId)
+            require(declaredBytes >= 0)
+            val path = canonicalPath.toByteArray(Charsets.UTF_8)
             commands.write("RECV".toByteArray(Charsets.US_ASCII))
             val length = path.size
             commands.write(byteArrayOf(length.toByte(), (length ushr 8).toByte(), (length ushr 16).toByte(), (length ushr 24).toByte()))
             commands.write(path)
             commands.flush()
-            return ReceiveStream(DataInputStream(input), declaredBytes, closeAction)
+            return ReceiveStream(DataInputStream(input), declaredBytes, onClose)
         } catch (e: Exception) {
-            runCatching(closeAction)
+            runCatching(onClose)
             throw e
         }
     }
@@ -75,7 +75,7 @@ object AdbSharedFileSync {
     fun receive(
         input: InputStream, commands: OutputStream, sink: OutputStream,
         canonicalPath: String, userId: Int, declaredBytes: Long
-    ): Long = open(input, commands, canonicalPath, userId, declaredBytes).use {
+    ): Long = openReceive(input, commands, canonicalPath, userId, declaredBytes).use {
         it.copyTo(sink, MAX_DATA).also { n -> check(n == declaredBytes) }
     }
 
