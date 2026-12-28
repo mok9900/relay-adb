@@ -22,13 +22,15 @@ class BackupDeviceTest {
         assertTrue(export.sources.isNotEmpty())
         assertEquals(own.apkCount, export.sources.size)
         val fixture = "Relay-ADB isolated emulator fixture only\n".toByteArray()
+        val sourceFile=File(context.cacheDir,"relay-source-fixture.txt").apply{writeBytes(fixture)}
+        val originalHash=DriveProtocol.sha256(sourceFile)
         fun source(path: String, data: ByteArray) = PortableBackup.Source(path, data.size.toLong()) { data.inputStream() }
         val manifest = JSONObject().put("format", 1).put("schema", 1).put("scope","synthetic-emulator-fixture")
         val sources = listOf(
             source("manifest.json", manifest.toString().toByteArray()),
             source("environment.json", DeviceEnvironmentScanner.scan(context).toJson().toString().toByteArray()),
             source("apps-index.json", export.indexJson().toString().toByteArray()),
-            source("files/0-fixture.txt", fixture)
+            PortableBackup.Source("files/0-fixture.txt",sourceFile.length()){sourceFile.inputStream()}
         ) + export.sources.map { PortableBackup.Source(it.path,it.length,it::open) }
         val password = "synthetic-fixture-only".toCharArray()
         val packageFile = File(context.cacheDir,"relay-fixture.relayenv")
@@ -40,9 +42,10 @@ class BackupDeviceTest {
             assertEquals(written, packageFile.inputStream().use { PortableBackup.verify(it,password,max) })
             assertEquals(written, packageFile.inputStream().use { PortableBackup.restore(it,password,staging,max) })
             assertArrayEquals(fixture,File(staging,"files/0-fixture.txt").readBytes())
+            assertEquals(originalHash,DriveProtocol.sha256(sourceFile))
             assertTrue(RestoreVerification.verify(staging,written.map { RestoreFileExpectation(it.path,it.length,it.sha256) }).all { it.verified })
             assertTrue(runCatching { packageFile.inputStream().use { PortableBackup.verify(it,"wrong-fixture-password".toCharArray(),max) } }.isFailure)
-        } finally { staging.deleteRecursively(); password.fill('\u0000') }
+        } finally { staging.deleteRecursively(); sourceFile.delete(); password.fill('\u0000') }
     }
 
     @Test fun incrementalChainOnAndroid() {
@@ -91,5 +94,26 @@ class BackupDeviceTest {
             assertEquals(info.longVersionCode,installed.longVersionCode)
             assertEquals("APK 설치 및 패키지·버전·공개 서명 확인 완료. 앱 데이터와 실행은 미검증.",kr.dot.relay.BackupPackageInstaller.message(context))
         }finally{root.deleteRecursively()}
+    }
+
+    @Test fun keystoreVaultRoundTrip() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val stage=File(context.cacheDir,"vault-test").apply{mkdirs()}
+        val file=File(stage,"fixture.relayenv")
+        val pass="synthetic-vault-fixture".toCharArray()
+        val data="test-vault-only".toByteArray()
+        val vault=DriveUploadVault(context,stage)
+        try{
+            file.outputStream().use{PortableBackup.write(it,pass,listOf(PortableBackup.Source("fixture.txt",data.size.toLong()){data.inputStream()}))}
+            val session=DriveUploadSession(java.net.URI("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic-fixture"),"fixture-account","fixture-folder",file.length(),DriveProtocol.sha256(file))
+            vault.save(session,file)
+            val loaded=requireNotNull(DriveUploadVault(context,stage).load())
+            assertEquals(session.sha256,loaded.session.sha256)
+            assertEquals(session.uri,loaded.session.uri)
+            assertEquals(file.canonicalFile,loaded.stage)
+            vault.clear()
+            assertNull(vault.load())
+            assertTrue(file.isFile)
+        }finally{vault.clear();stage.deleteRecursively();pass.fill('\u0000')}
     }
 }

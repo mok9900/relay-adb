@@ -13,6 +13,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -436,16 +438,18 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("파일 ${model.files.size}개 · ${model.files.sumOf { it.bytes }} B")
         OutlinedButton(model::scan, enabled = !model.active) { Text("설치 앱 분석") }
         model.inventory?.let { inv ->
-            Text("조회 앱 ${inv.apps.size}개 · 선택 ${model.selectedApps.size}개")
+            Text("조회 앱 ${inv.apps.size}개 · 선택 ${model.selectedApps.size}개 · APK ${inv.apps.filter{it.packageName in model.selectedApps}.sumOf{it.apkBytes}} B")
             OutlinedTextField(query, { query = it }, label = { Text("앱 이름 / 패키지 검색") }, modifier = Modifier.fillMaxWidth())
-            inv.apps.filter { it.label.contains(query, true) || it.packageName.contains(query, true) }.take(30).forEach { app ->
+            val visibleApps = remember(inv,query){inv.apps.filter { it.label.contains(query,true)||it.packageName.contains(query,true) }}
+            LazyColumn(Modifier.fillMaxWidth().height(320.dp)) { items(visibleApps,key={it.packageName}) { app ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     BackupAppIcon(app.packageName)
                     Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
                     Checkbox(app.packageName in model.selectedApps, { model.chooseApp(app.packageName, it) }, enabled = !model.active && model.mode!=BackupMode.QUICK && app.apkComplete && !app.system)
                 }
             }
-            Text("검색 결과 앞 30개 표시. 시스템 APK는 호환성 위험으로 제외하며, 검색으로 추가 항목을 선택할 수 있습니다.", style = MaterialTheme.typography.bodySmall)
+            }
+            Text("검색 결과 ${visibleApps.size}개. 시스템 APK는 호환성 위험으로 제외합니다.", style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider()
         Text("2. 암호화 및 저장", style = MaterialTheme.typography.titleMedium)

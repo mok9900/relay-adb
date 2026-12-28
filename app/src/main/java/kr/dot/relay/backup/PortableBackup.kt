@@ -5,6 +5,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -12,14 +14,15 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Portable backup format v1. Caller owns streams and must supply an exclusively
+ * Portable backup formats v1 and v2. Caller owns streams and must supply an exclusively
  * owned private staging directory. Never exposes restored files to the target
  * environment before the complete archive has been authenticated.
  */
 object PortableBackup {
     data class Source(val path: String, val length: Long, val open: () -> InputStream)
     data class Entry(val path: String, val length: Long, val sha256: String)
-    private val magic = byteArrayOf(82, 76, 89, 66, 75, 80, 1, 0)
+    private val magicPrefix = byteArrayOf(82, 76, 89, 66, 75, 80)
+    private const val CURRENT_VERSION = 2
     private const val CHUNK = 256 * 1024
     private const val TAG = 16
     private const val MAX_ENTRIES = 100_000
@@ -27,8 +30,9 @@ object PortableBackup {
     private const val ITERATIONS = 600_000
     private val random = SecureRandom()
 
-    private fun header(): ByteArray = ByteBuffer.allocate(40)
-        .put(magic).putInt(ITERATIONS).putInt(CHUNK)
+    private fun version(header: ByteArray): Int = header[6].toInt() and 255
+    private fun header(formatVersion: Int): ByteArray = ByteBuffer.allocate(40)
+        .put(magicPrefix).put(formatVersion.toByte()).put(0.toByte()).putInt(ITERATIONS).putInt(CHUNK)
         .put(ByteArray(16).also(random::nextBytes))
         .put(ByteArray(8).also(random::nextBytes)).array()
 
@@ -38,13 +42,73 @@ object PortableBackup {
         return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded }
         finally { spec.clearPassword() }
     }
-    private fun frameCipher(mode: Int, key: ByteArray, header: ByteArray, seq: Int, len: Int): Cipher {
+    private fun frameCipher(mode: Int, key: ByteArray, header: ByteArray, seq: Int, len: Int, stored: Int): Cipher {
         require(seq >= 0 && seq < Int.MAX_VALUE) { "Too many frames" }
         val nonce = ByteBuffer.allocate(12).put(header, 32, 8).putInt(seq).array()
         return Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(mode, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
             updateAAD(header)
-            updateAAD(ByteBuffer.allocate(8).putInt(seq).putInt(len).array())
+            val aad = ByteBuffer.allocate(if (version(header) == 1) 8 else 12).putInt(seq).putInt(len)
+            if (version(header) == 2) aad.putInt(stored)
+            updateAAD(aad.array())
+        }
+    }
+    // Sample the byte histogram before attempting DEFLATE. Near-uniform
+    // payloads (typically JPEG/video/APK ciphertext) stay raw.
+    private fun worthCompressing(input: ByteArray, n: Int): Boolean {
+        if (n < 128) return false
+        if (n < 4096) return true
+        val counts = IntArray(256)
+        val samples = 4096
+        repeat(samples) { i -> counts[input[(i.toLong() * n / samples).toInt()].toInt() and 255]++ }
+        val expected = samples / 256
+        var squaredDeviation = 0
+        for (count in counts) { val d = count - expected; squaredDeviation += d * d }
+        // chi-square > 420 indicates a substantially nonuniform histogram.
+        return squaredDeviation > 420 * expected
+    }
+    private fun compressSmaller(input: ByteArray, n: Int): ByteArray? {
+        if (!worthCompressing(input, n)) return null
+        val scratch = ByteArray(n)
+        val codec = Deflater(Deflater.BEST_SPEED, true)
+        try {
+            codec.setInput(input, 0, n)
+            codec.finish()
+            var used = 0
+            while (!codec.finished() && used < n) {
+                val count = codec.deflate(scratch, used, n - used)
+                if (count <= 0) return null
+                used += count
+            }
+            return if (codec.finished() && used in 1 until n) scratch.copyOf(used) else null
+        } finally {
+            codec.end()
+            scratch.fill(0)
+        }
+    }
+    private fun decompressExact(input: ByteArray, expected: Int): ByteArray {
+        val codec = Inflater(true)
+        val decoded = ByteArray(expected)
+        var ok = false
+        try {
+            codec.setInput(input)
+            var used = 0
+            while (used < expected && !codec.finished()) {
+                val count = codec.inflate(decoded, used, expected - used)
+                require(count > 0) { "Incomplete compressed frame" }
+                used += count
+            }
+            if (!codec.finished()) {
+                // Consume only an end marker, never permit any extra output.
+                val extra = ByteArray(1)
+                require(codec.inflate(extra) == 0) { "Compressed frame exceeds declared size" }
+            }
+            require(used == expected && codec.finished() && codec.remaining == 0) { "Invalid compressed frame" }
+            ok = true
+            return decoded
+        } finally {
+            codec.end()
+            if (!ok) decoded.fill(0)
         }
     }
     private class FramesOut(val raw: DataOutputStream, val h: ByteArray, val key: ByteArray) : OutputStream() {
@@ -67,9 +131,15 @@ object PortableBackup {
             }
         }
         private fun emit(n: Int) {
-            val encrypted = frameCipher(Cipher.ENCRYPT_MODE, key, h, seq++, n).doFinal(buf, 0, n)
-            raw.writeInt(n)
-            raw.write(encrypted)
+            val compressed = if (version(h) == 2 && n > 0) compressSmaller(buf, n) else null
+            val stored = compressed?.size ?: n
+            try {
+                val encrypted = frameCipher(Cipher.ENCRYPT_MODE, key, h, seq++, n, stored)
+                    .doFinal(compressed ?: buf, 0, stored)
+                raw.writeInt(n)
+                if (version(h) == 2) raw.writeInt(stored)
+                raw.write(encrypted)
+            } finally { compressed?.fill(0) }
             offset = 0
         }
         fun finish() {
@@ -90,9 +160,14 @@ object PortableBackup {
             frame.fill(0)
             val n = raw.readInt()
             require(n in 0..CHUNK) { "Invalid frame length" }
-            val cipherText = ByteArray(n + TAG)
+            val stored = if (version(h) == 2) raw.readInt() else n
+            require(if (n == 0) stored == 0 else stored in 1..n) { "Invalid stored frame length" }
+            val cipherText = ByteArray(stored + TAG)
             raw.readFully(cipherText)
-            frame = frameCipher(Cipher.DECRYPT_MODE, key, h, seq++, n).doFinal(cipherText)
+            val clear = frameCipher(Cipher.DECRYPT_MODE, key, h, seq++, n, stored).doFinal(cipherText)
+            frame = if (stored == n) clear else try {
+                decompressExact(clear, n)
+            } finally { clear.fill(0) }
             offset = 0
             if (n == 0) {
                 require(raw.read() == -1) { "Trailing archive data" }
@@ -136,7 +211,8 @@ object PortableBackup {
             return digest.digest()
         } finally { buffer.fill(0) }
     }
-    fun write(out: OutputStream, password: CharArray, sources: List<Source>): List<Entry> {
+    fun write(out: OutputStream, password: CharArray, sources: List<Source>, formatVersion: Int = CURRENT_VERSION): List<Entry> {
+        require(formatVersion in 1..CURRENT_VERSION) { "Unsupported write format" }
         require(sources.size <= MAX_ENTRIES)
         val names = HashSet<String>()
         var pathCharacters = 0L
@@ -148,7 +224,7 @@ object PortableBackup {
         require(names.none { name -> generateSequence(name.substringBeforeLast('/', "")) {
             it.substringBeforeLast('/', "").takeIf(String::isNotEmpty)
         }.any { it.isNotEmpty() && it in names } }) { "File/directory conflict" }
-        val h = header()
+        val h = header(formatVersion)
         val k = key(password, h)
         try {
             val raw = DataOutputStream(out)
@@ -207,7 +283,7 @@ object PortableBackup {
         val raw = DataInputStream(input)
         val h = ByteArray(40).also(raw::readFully)
         val fields = ByteBuffer.wrap(h)
-        require(h.copyOfRange(0, 8).contentEquals(magic) && fields.getInt(8) == ITERATIONS &&
+        require(h.copyOfRange(0, 6).contentEquals(magicPrefix) && version(h) in 1..CURRENT_VERSION && h[7] == 0.toByte() && fields.getInt(8) == ITERATIONS &&
             fields.getInt(12) == CHUNK) { "Unsupported package format" }
         val k = key(password, h)
         try {

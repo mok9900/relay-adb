@@ -45,3 +45,10 @@ Relay ADB source: Apache License 2.0, see [LICENSE](LICENSE). Third-party projec
 - [연결 정책과 진단](distribution/CONNECTIVITY.md): 실제 인터페이스 주소, IPv6, 독립 포트 및 페어링 후 같은 기기 mDNS 후보.
 - [릴리스 서명과 0.1.0 마이그레이션](distribution/SIGNING.md): 구버전 임시 디버그 서명과 호환되지 않습니다. 0.2.0이 지속 서명 기준입니다.
 - Update Center는 서명된 데이터 전용 핫픽스, 이전 설정 복원, APK 검증과 Android 설치 승인을 제공합니다. 기기 권한, 인증, APK 코드 자체는 핫픽스로 바뀌지 않습니다.
+
+## Backup & Migration preview (0.2.5)
+- [사용 안내](docs/BACKUP-USER-GUIDE.md)
+- [요구사항 70 추적](docs/REQUIREMENT-70-MATRIX.md)
+- [암호화 파일 형식](docs/PORTABLE-BACKUP-V1.md) / [증분 아카이브](docs/BACKUP-INCREMENTAL-ARCHIVES.md)
+- [Drive 연동](docs/backup/DRIVE.md) / [복원 호환성](docs/RESTORE-COMPATIBILITY.md)
+- [검증 범위 및 한계](docs/BACKUP-MIGRATION-STATUS.md)

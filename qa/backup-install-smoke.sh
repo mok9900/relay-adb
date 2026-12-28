@@ -5,14 +5,18 @@ a(){ adb -s "$serial" "$@"; }
 [[ "$(a shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
 # Only the disposable CI emulator and synthetic parallel APK are ever affected.
 mkdir -p ui-evidence
+cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/relay-original-debug.apk"
+cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$RUNNER_TEMP/relay-original-test.apk"
 ./gradlew :app:assembleDebug -PrelayParallel=true
 fixture=app/build/outputs/apk/debug/app-debug.apk
 test -s "$fixture"
+"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$fixture" | head -1 | grep "name=\x27kr.dot.relay.parallel\x27" >/dev/null
+a install -r "$RUNNER_TEMP/relay-original-debug.apk"
 a shell -T "run-as kr.dot.relay sh -c 'cat > cache/install-fixture.apk'" < "$fixture"
 a shell appops set kr.dot.relay REQUEST_INSTALL_PACKAGES allow
 a shell am start -W -n kr.dot.relay/.MainActivity
 # Install test runner if the connectedDebugAndroidTest task cleaned it up.
-a install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+a install -r "$RUNNER_TEMP/relay-original-test.apk"
 a shell am instrument -w -e class 'kr.dot.relay.backup.BackupDeviceTest#fixtureInstallRequest' -e relayInstallFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner > ui-evidence/install-fixture-test.txt 2>&1 &
 pid=$!
 approved=0
@@ -40,7 +44,11 @@ PY
 done
 wait "$pid"
 cat ui-evidence/install-fixture-test.txt
+if [[ "$approved" != 1 ]]; then a exec-out screencap -p > ui-evidence/install-failure.png; fi
 test "$approved" -eq 1
 grep -q 'OK (1 test)' ui-evidence/install-fixture-test.txt
 a shell pm list packages kr.dot.relay.parallel | tr -d '\r' | grep -Fx 'package:kr.dot.relay.parallel'
-printf '%s\n' 'PASS: explicit Android installation approval, package/version/public signer verification.' > ui-evidence/install-fixture-result.txt
+a shell am start -W -n kr.dot.relay.parallel/kr.dot.relay.MainActivity | tee ui-evidence/fixture-launch.txt
+grep -q 'Status: ok' ui-evidence/fixture-launch.txt
+a exec-out screencap -p > ui-evidence/installed-fixture-launch.png
+printf '%s\n' 'PASS: explicit Android installation approval, package/version/public signer verification, launch status OK.' > ui-evidence/install-fixture-result.txt
