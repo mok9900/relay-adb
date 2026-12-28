@@ -48,7 +48,8 @@ class ScheduledBackupAndroidTest {
     // the current DocumentsUI item_root; never use the preview icon or a fixed point.
     private fun tapFixtureTitle(label:String,candidate:AccessibilityNodeInfo):Boolean {
         if(label !in setOf(ScheduledFixtureProvider.FIXTURE,"QA Source","QA Destination"))return false
-        if(candidate.text?.toString()!=label || candidate.viewIdResourceName!="android:id/title" ||
+        if(candidate.text?.toString()!=label || candidate.viewIdResourceName?.endsWith(":id/title")!=true ||
+            candidate.className?.toString()!="android.widget.TextView" ||
             !candidate.isVisibleToUser || !candidate.isEnabled)return false
         val pkg=candidate.packageName?.toString()
         if(pkg!="com.android.documentsui" && pkg!="com.google.android.documentsui")return false
@@ -65,16 +66,11 @@ class ScheduledBackupAndroidTest {
         val metrics=ctx.resources.displayMetrics
         if(!titleBounds.contains(x,y)||!itemBounds.contains(x,y)||!windowBounds.contains(x,y)||
             x !in 0 until metrics.widthPixels||y !in 0 until metrics.heightPixels)return false
-        val start=SystemClock.uptimeMillis()
-        val down=android.view.MotionEvent.obtain(start,start,android.view.MotionEvent.ACTION_DOWN,x.toFloat(),y.toFloat(),0)
-        val up=android.view.MotionEvent.obtain(start,start,android.view.MotionEvent.ACTION_UP,x.toFloat(),y.toFloat(),0)
-        try {
-            down.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
-            up.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
-            val pressed=automation.injectInputEvent(down,true)
-            val released=automation.injectInputEvent(up,true)
-            return pressed&&released
-        } finally { down.recycle();up.recycle() }
+        // The disposable emulator's normal input command supplies a genuine touchscreen
+        // gesture with system timing/device routing, unlike synthetic zero-duration events.
+        // No app-op, URI permission, picker result or provider contents are modified here.
+        val response=shell("input touchscreen tap $x $y")
+        return response.isBlank()
     }
     private fun clickNow(label:String):Boolean{
         for(candidate in matching(label)){
@@ -118,7 +114,20 @@ class ScheduledBackupAndroidTest {
             check(click("Use this folder")){"Tree selection missing: "+pickerEvidence()}
             check(click("Allow")){"System tree grant dialog missing: "+pickerEvidence()}
         } else {
-            check(click(ScheduledFixtureProvider.FIXTURE)){"Synthetic file not found: "+pickerEvidence()}
+            // Grid display exposes a separate preview button and a non-clickable card.
+            // Switch to the actual system list layout before issuing a label-bound tap.
+            if(pickerNode("List view")!=null){
+                check(click("List view")){"DocumentsUI list-layout switch failed: "+pickerEvidence()}
+                check(waitFor{pickerNode("Grid view")!=null && pickerNode(ScheduledFixtureProvider.FIXTURE)!=null}){"List layout not confirmed: "+pickerEvidence()}
+            }
+            check(pickerNode("Grid view")!=null){"DocumentsUI list layout unavailable: "+pickerEvidence()}
+            check(waitFor{matching(ScheduledFixtureProvider.FIXTURE).any{tapFixtureTitle(ScheduledFixtureProvider.FIXTURE,it)}}){"Synthetic list row could not be tapped: "+pickerEvidence()}
+            // Some DocumentsUI releases present a final Open control when one document is selected.
+            // Accept only that verified system control, never a preview action.
+            if(!waitFor(5_000){ScheduledFixturePicker.finished} && pickerNode("Open")!=null &&
+                pickerNode(ScheduledFixtureProvider.FIXTURE)!=null){
+                check(click("Open")){"System Open control failed: "+pickerEvidence()}
+            }
         }
         check(waitFor{ScheduledFixturePicker.finished}){"Picker did not return: "+pickerEvidence()}
         return requireNotNull(ScheduledFixturePicker.result){"Picker returned no URI grant: "+ScheduledFixturePicker.error}
