@@ -50,6 +50,28 @@ jobs:
         run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
       - name: Summarize verified JUnit results
         run: python3 qa/report_tests.py app/build/test-results/testDebugUnitTest
+      - name: Build independently installable parallel preview (never a canonical upgrade)
+        if: github.event_name == 'pull_request' && github.head_ref == 'feat/70-backup-continuation'
+        run: |
+          ./gradlew --no-daemon :app:assembleDebug -PrelayParallel=true
+          mkdir -p parallel-preview
+          cp app/build/outputs/apk/debug/app-debug.apk parallel-preview/Relay-ADB-Parallel.apk
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          "$bt/aapt2" dump badging parallel-preview/Relay-ADB-Parallel.apk > parallel-preview/badging.txt
+          grep -q "^package: name='kr.dot.relay.parallel' " parallel-preview/badging.txt
+          "$bt/apksigner" verify --verbose --print-certs parallel-preview/Relay-ADB-Parallel.apk > parallel-preview/signature.txt
+          (cd parallel-preview && sha256sum Relay-ADB-Parallel.apk > SHA256SUMS)
+          cat parallel-preview/SHA256SUMS
+          grep '^package:' parallel-preview/badging.txt
+          printf '%s\n' 'Separate diagnostic application; independent package, settings, ADB identity and temporary CI debug signing certificate. Does not update or replace kr.dot.relay. No canonical release or persistent update compatibility is claimed.' > parallel-preview/README.txt
+      - name: Upload independently installable preview
+        if: github.event_name == 'pull_request' && github.head_ref == 'feat/70-backup-continuation'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: relay-parallel-preview
+          path: parallel-preview/
+          if-no-files-found: error
+          retention-days: 14
       - name: Sign APK with the provisioned, pinned release key
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
         env:
