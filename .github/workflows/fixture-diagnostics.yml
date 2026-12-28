@@ -1,0 +1,27 @@
+name: Inspect isolated APK install fixture evidence
+on:
+  push:
+    branches: ['qa/70-install-evidence']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download synthetic emulator evidence from prior CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52225545331 --repo "$GITHUB_REPOSITORY" --name relay-ui-evidence --dir "$RUNNER_TEMP/diag"
+          cd "$RUNNER_TEMP/diag"
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as E
+          p=pathlib.Path('install-window.xml')
+          for n in E.parse(p).iter('node'):
+            if n.get('text') or n.get('content-desc'):
+              print('UI',n.get('package'),n.get('resource-id'),n.get('text'),n.get('content-desc'),n.get('bounds'))
+          f=pathlib.Path('relay-fixture.relayenv')
+          print('Previously uploaded fixture size:',f.stat().st_size)
+          print('Header format valid:',f.open('rb').read(6)==b'RLYBKP')
+          PY
