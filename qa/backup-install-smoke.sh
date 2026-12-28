@@ -10,7 +10,8 @@ cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$RUNNER_TE
 ./gradlew :app:assembleDebug -PrelayParallel=true
 fixture=app/build/outputs/apk/debug/app-debug.apk
 test -s "$fixture"
-"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$fixture" | head -1 | grep "name=\x27kr.dot.relay.parallel\x27" >/dev/null
+"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$fixture" > ui-evidence/fixture-badging.txt
+sed -n '1p' ui-evidence/fixture-badging.txt | grep -F "name='kr.dot.relay.parallel'" >/dev/null
 a install -r "$RUNNER_TEMP/relay-original-debug.apk"
 a shell -T "run-as kr.dot.relay sh -c 'cat > cache/install-fixture.apk'" < "$fixture"
 a shell appops set kr.dot.relay REQUEST_INSTALL_PACKAGES allow
