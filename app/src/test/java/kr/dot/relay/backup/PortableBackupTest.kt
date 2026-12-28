@@ -37,6 +37,11 @@ class PortableBackupTest {
             assertTrue(dir.list()!!.isEmpty())
         }
     }
+    @Test fun verifyWithoutStaging() {
+        val entries = PortableBackup.verify(packageBytes().inputStream(), password, 900_000)
+        assertEquals(3, entries.size)
+        assertEquals(contents.size.toLong(), entries[1].length)
+    }
     @Test fun wrongPasswordClearsStaging() = failsCleanly(packageBytes(), "incorrect-recovery-password".toCharArray())
     @Test fun dataTamperAndTruncationRejected() {
         val bytes = packageBytes()
