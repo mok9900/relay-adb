@@ -57,6 +57,16 @@ a exec-out screencap -p > "$out/tablet-dark-apps-disconnected.png"
 ui "백업" tap
 ui "백업 및 마이그레이션"
 a exec-out screencap -p > "$out/tablet-dark-backup.png"
+ui "승인 범위 전체 백업" tap
+ui "설치 앱 분석" tap
+ui "현재 사용자 읽기 가능한 앱 전체 선택" tap
+dump
+python3 - "$out/window.xml" <<'PY'
+import sys,xml.etree.ElementTree as E
+texts=[n.get("text","") for n in E.parse(sys.argv[1]).iter("node")]
+assert any("현재 사용자에서 확인된 읽기 가능한 사용자 앱" in t and "선택" in t for t in texts),texts
+PY
+a exec-out screencap -p > "$out/tablet-full-accessible-selection.png"
 a shell wm size reset
 a shell wm density reset
 printf '%s\n' 'PASS: rendered Android emulator navigation, light/dark overview and wide app workspace. Backup Center rendered; no ADB pairing or live cloud account tested.' | tee "$out/result.txt"

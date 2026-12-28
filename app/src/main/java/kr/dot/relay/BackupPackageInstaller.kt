@@ -29,7 +29,7 @@ internal object BackupPackageInstaller {
     @Synchronized fun request(c: Context, app: RestoreApp, root: File, records: List<PortableBackup.Entry>) {
         require(!pending(c)) { "이전 설치 작업을 먼저 완료하세요." }
         require(!UpdateCoordinator.blocksAdb(c)) { "앱 업데이트 작업을 먼저 끝내세요." }
-        require(app.packageName != c.packageName && !app.vendorSystem && app.splitsComplete)
+        require(app.packageName != c.packageName && app.packageName != "kr.dot.relay" && !app.vendorSystem && app.splitsComplete)
         require(app.packageName.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")))
         require(c.packageManager.canRequestPackageInstalls()) { "Android 설정에서 Relay-ADB의 앱 설치 요청을 허용해야 합니다." }
         val prefix = "apps/${app.packageName}/"

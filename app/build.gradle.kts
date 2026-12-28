@@ -11,6 +11,8 @@ val gitRevision = providers.environmentVariable("RELAY_GIT_SHA")
     .orElse(providers.environmentVariable("GITHUB_SHA")).orElse("0".repeat(40)).get()
 require(gitRevision.matches(Regex("[0-9a-f]{40}"))) { "Release Git SHA must have 40 lowercase hex digits" }
 val relayParallel = providers.gradleProperty("relayParallel").orNull == "true"
+val relayQaFixtures = providers.gradleProperty("relayQaFixtures").orNull == "true"
+require(!(relayParallel && relayQaFixtures)) { "QA fixture provider must not ship in parallel preview" }
 
 android {
     namespace = "kr.dot.relay"
@@ -37,6 +39,11 @@ android {
         ).forEach { (field, json) -> buildConfigField("int", field, releaseIdentity[json].toString()) }
     }
     sourceSets["main"].java.srcDir(rootProject.file("vendor/libadb-android/java"))
+    if (relayQaFixtures) {
+        sourceSets["debug"].manifest.srcFile("src/qaFixtures/AndroidManifest.xml")
+        sourceSets["debug"].java.srcDir("src/qaFixtures/java")
+        sourceSets["androidTest"].java.srcDir("src/qaFixtureTest/java")
+    }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
@@ -30,7 +32,7 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
-internal enum class BackupMode(val title:String) { QUICK("빠른 환경 백업"), APPLICATION("앱 APK 백업"), CUSTOM("사용자 선택 백업"), MIGRATION("에뮬레이터 이전용") }
+internal enum class BackupMode(val title:String) { QUICK("빠른 환경 백업"), APPLICATION("앱 APK 백업"), FULL_ACCESSIBLE("승인 범위 전체 백업"), CUSTOM("사용자 선택 백업"), MIGRATION("에뮬레이터 이전용") }
 
 internal data class SelectedBackupFile(val uri: Uri, val name: String, val bytes: Long, val mime: String)
 
@@ -53,7 +55,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     private var job: Job? = null
     var writtenBytes by mutableStateOf(0L); private set
     var plannedBytes by mutableStateOf(0L); private set
-    fun cancel() { job?.cancel() }
+    fun cancel() { treeCancelled.set(true); job?.cancel() }
     private fun startCheckpoint(): UUID {
         val previous=journal.read()
         if (previous!=null && previous.state !in setOf(BackupJobState.COMPLETED,BackupJobState.PARTIALLY_COMPLETED,BackupJobState.CANCELLED,BackupJobState.FAILED))
@@ -69,6 +71,18 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf("사용자가 선택한 파일과 APK만 수집합니다."); private set
     var files by mutableStateOf<List<SelectedBackupFile>>(emptyList()); private set
     var excludedFiles by mutableStateOf(0); private set
+    var treeScan by mutableStateOf<SafTreeScan?>(null); private set
+    private val treeCancelled=java.util.concurrent.atomic.AtomicBoolean(false)
+    private var restoredTreeDirs:List<String> = emptyList()
+    private var restoredTreeMime:Map<String,String> = emptyMap()
+    var safeSettingsMetadata by mutableStateOf<Map<String,String>>(emptyMap()); private set
+    fun scanTree(uri:Uri) = work("선택 폴더 분석") {
+        treeScan=null
+        treeCancelled.set(false)
+        val selected=withContext(Dispatchers.IO){SafTreeScanner(getApplication<Application>()).scan(uri,cancelled={treeCancelled.get()})}
+        treeScan=selected;stage="대기";status="선택 폴더: 파일 ${selected.files.size}개 · 디렉터리 ${selected.directories.size}개 · 제외 ${selected.skips.size}건"
+    }
+    fun clearTree(){if(!active)treeScan=null}
     private var stagingIncremental = false
     var inventory by mutableStateOf<AppInventory?>(null); private set
     var selectedApps by mutableStateOf<Set<String>>(emptySet()); private set
@@ -86,12 +100,15 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) { BackupPackageInstaller.request(getApplication<Application>(), app, root, copies) }
         refreshInstallStatus(); stage = "Android 설치 승인 대기"
     }
-    init { viewModelScope.launch(Dispatchers.IO) { getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("relay-(restore|incremental-scratch)-[0-9a-f-]{36}")) }?.forEach { it.deleteRecursively() } } }
+    init {
+        val oldScratch=getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("relay-(restore|incremental-scratch)-[0-9a-f-]{36}")) }.orEmpty()
+        viewModelScope.launch(Dispatchers.IO){ oldScratch.forEach { it.deleteRecursively() } }
+    }
     private var staging: File? = null
     private var restoredEntries: List<PortableBackup.Entry> = emptyList()
-    val canExportFiles: Boolean get() = staging != null && restoredEntries.any { it.path.startsWith("files/") }
+    val canExportFiles: Boolean get() = staging != null && (restoredEntries.any { it.path.startsWith("files/") } || restoredTreeDirs.isNotEmpty())
     private fun invalidateRestore():File? {
-        val old=staging;staging=null;restoredEntries=emptyList();restorePlan=null;restoreSummary="";stagingIncremental=false;incrementalReady=false;incrementalPoint=null
+        val old=staging;staging=null;restoredEntries=emptyList();restorePlan=null;restoreSummary="";stagingIncremental=false;restoredTreeDirs=emptyList();restoredTreeMime=emptyMap();safeSettingsMetadata=emptyMap();incrementalReady=false;incrementalPoint=null
         return old
     }
 
@@ -115,10 +132,17 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         stage = "대기"
         status = "현재 사용자에서 조회 가능한 앱 ${found.apps.size}개. 앱 내부 데이터는 수집하지 않습니다."
     }
+    fun chooseAllReadableApps() {
+        if(active || mode!=BackupMode.FULL_ACCESSIBLE)return
+        val found=inventory?:return
+        selectedApps=found.apps.filter{it.installed && !it.system && it.apkComplete}.map{it.packageName}.toSet()
+        status="현재 사용자에서 확인된 읽기 가능한 사용자 앱 ${selectedApps.size}개 선택. 저장 전 범위를 다시 승인하세요."
+    }
     fun chooseApp(id: String, checked: Boolean) {
         if (!active) selectedApps = if (checked) selectedApps + id else selectedApps - id
     }
     fun chooseFiles(uris: List<Uri>) = work("파일 검사") {
+        files=emptyList();excludedFiles=0
         val (chosen, skipped) = withContext(Dispatchers.IO) {
             var excluded = 0
             val list = uris.distinct().mapNotNull { uri ->
@@ -144,8 +168,11 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         backupVerified = false
         val chosenMode=mode
         val cut = if(chosenMode==BackupMode.APPLICATION) emptyList() else files.toList()
+        val selectionExclusions = if(chosenMode==BackupMode.APPLICATION) 0 else excludedFiles
         val packages = if(chosenMode==BackupMode.QUICK) emptySet() else selectedApps.toSet()
         val scanned = inventory
+        val tree = if(chosenMode==BackupMode.APPLICATION)null else treeScan
+        treeCancelled.set(false)
         work("암호화·저장") {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -154,6 +181,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     require(uri.scheme == "content")
                     val device = DeviceEnvironmentScanner.scan(getApplication<Application>())
                     val export = engine.prepare(packages)
+                    val fullInventory = if(chosenMode==BackupMode.FULL_ACCESSIBLE) engine.scan() else scanned ?: if(chosenMode==BackupMode.QUICK || chosenMode==BackupMode.MIGRATION) engine.scan() else null
+                    val eligibleFullApps=if(chosenMode==BackupMode.FULL_ACCESSIBLE) requireNotNull(fullInventory).apps.filter{it.installed && !it.system && it.apkComplete}.map{it.packageName}.toSet() else packages
                     val meta = JSONObject().apply {
                         put("format", 1); put("schema", 1); put("restoreEngine",1); put("migration",0); put("backupId", UUID.randomUUID().toString())
                         put("sourceAppVersion", BuildConfig.VERSION_NAME); put("backupType",chosenMode.name)
@@ -161,6 +190,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         put("scope", "explicitly-selected-local-user")
                         put("appPrivateData", "excluded")
                         put("credentials", "excluded")
+                        put("explicitFileSelection", JSONObject().put("requested", cut.size+selectionExclusions).put("included",cut.size).put("excluded",selectionExclusions))
+                        if(chosenMode==BackupMode.FULL_ACCESSIBLE) put("fullScope",JSONObject().put("scope","current user, selected SAF files/folders; non-system readable APKs").put("visibleApps",requireNotNull(fullInventory).apps.size).put("eligibleApks",eligibleFullApps.size).put("selectedApks",packages.size).put("notSelectedOrUnavailable",requireNotNull(fullInventory).apps.count{it.packageName !in packages}))
                         put("files", JSONArray(cut.mapIndexed { index, f -> JSONObject().put("path", "files/$index-${f.name}").put("length", f.bytes).put("mime", f.mime) }))
                     }
                     fun json(path: String, value: String): PortableBackup.Source {
@@ -172,15 +203,15 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         json("environment.json", device.toJson().toString()),
                         json("apps-index.json", export.indexJson().toString())
                     )
-                    val fullInventory = scanned ?: if(chosenMode==BackupMode.QUICK || chosenMode==BackupMode.MIGRATION) engine.scan() else null
                     if (fullInventory != null) sources += json("local-inventory.json", fullInventory.toJson().toString())
+                    if(tree!=null){sources+=json("tree-index.json",tree.manifestJson().toString());sources.addAll(tree.sources())}
                     sources += json("relay-appearance.json", JSONObject().put("theme", getApplication<Application>().getSharedPreferences("appearance",android.content.Context.MODE_PRIVATE).getString("theme","SYSTEM")).toString())
                     cut.forEachIndexed { i, f ->
                         sources += PortableBackup.Source("files/$i-${f.name}", f.bytes) {
                             resolver.openInputStream(f.uri) ?: throw IOException("선택 파일 열기 실패")
                         }
                     }
-                    export.sources.forEach { f ->
+                    (export.sources+export.icons).forEach { f ->
                         sources += PortableBackup.Source(f.path, f.length) { f.open() }
                     }
                     val total = sources.fold(0L) { n, f -> Math.addExact(n, f.length) }
@@ -207,8 +238,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         }, password, total)
                     } ?: throw IOException("저장 후 다시 읽기 실패")
                     check(saved == checked) { "저장 후 무결성 불일치" }
-                    journal.update(id,if(export.apps.size==packages.size) BackupJobState.COMPLETED else BackupJobState.PARTIALLY_COMPLETED,total)
-                    "${checked.size}개 항목 · $total 바이트 검증, APK 및 제외 정보 ${export.exclusions.size}건" to (export.apps.size!=packages.size)
+                    val partial = export.apps.size!=packages.size || export.icons.size!=export.apps.size || tree?.skips?.isNotEmpty()==true || selectionExclusions>0 || (chosenMode==BackupMode.FULL_ACCESSIBLE && eligibleFullApps!=packages)
+                    journal.update(id,if(partial) BackupJobState.PARTIALLY_COMPLETED else BackupJobState.COMPLETED,total)
+                    "${checked.size}개 항목 · $total 바이트 검증, 파일 ${cut.size}/${cut.size+selectionExclusions} · 앱 APK ${export.apps.size}/${packages.size} · 아이콘 ${export.icons.size}/${export.apps.size} · 폴더 제외 ${tree?.skips?.size?:0}건" to partial
                     } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
                 }
                 backupVerified = true
@@ -221,14 +253,19 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         if (active || installPending) { password.fill('\u0000'); return }
         val old=invalidateRestore()
         work("복호화·무결성 검증") {
+            val pendingRoot=File(getApplication<Application>().cacheDir,"relay-restore-${UUID.randomUUID()}")
             try {
             val next = withContext(Dispatchers.IO) {
                 old?.deleteRecursively()
-                val root = File(getApplication<Application>().cacheDir, "relay-restore-${UUID.randomUUID()}")
+                val root = pendingRoot
                 check(root.mkdir())
                 try {
                     val capacity = (root.usableSpace - 32L*1024*1024).coerceAtLeast(0)
-                    val records = resolver.openInputStream(uri)?.use { PortableBackup.restore(it, password, root, capacity) }
+                    val ioContext=currentCoroutineContext()
+                    val records = resolver.openInputStream(uri)?.use { raw -> PortableBackup.restore(object:java.io.FilterInputStream(raw){
+                        override fun read():Int{ioContext.ensureActive();return super.read()}
+                        override fun read(b:ByteArray,off:Int,len:Int):Int{ioContext.ensureActive();return super.read(b,off,len)}
+                    }, password, root, capacity) }
                         ?: throw IOException("백업 파일 열기 실패")
                     require(records.any { it.path == "manifest.json" }) { "Relay 환경 매니페스트가 없습니다." }
                     require(File(root, "manifest.json").length() in 1..8_000_000)
@@ -255,13 +292,43 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             reported.isNotEmpty() && reported == certs && paths == apkRecords.map { it.path }.toSet() &&
                             apkRecords.size == a.getInt("apkCount") && a.optBoolean("apkComplete") && !a.isNull("nativeAbis")
                         RestoreApp(name, a.getLong("versionCode"), a.getInt("minSdk"), strings(a.optJSONArray("nativeAbis")),
-                            certs, apkRecords.sumOf { it.length }, a.optBoolean("system") || name == getApplication<Application>().packageName, complete)
+                            certs, apkRecords.sumOf { it.length }, a.optBoolean("system") || name == getApplication<Application>().packageName || name == "kr.dot.relay", complete)
                     }
                     val installed = engine.scan().apps.associate { it.packageName to InstalledRestoreApp(it.versionCode, it.signerSha256) }
                     val plan = RestorePlanner.plan(apps, RestoreTarget(android.os.Build.VERSION.SDK_INT,
                         android.os.Build.SUPPORTED_ABIS.toSet(), installed), root.usableSpace,
                         records.filter { it.path.startsWith("files/") }.sumOf { it.length })
-                    Triple(root, records, plan)
+                    val treeIndex = File(root,"tree-index.json")
+                    val treeResult = if(treeIndex.isFile){
+                        require(treeIndex.length() in 1..32_000_000)
+                        val t=JSONObject(treeIndex.readText());require(t.getInt("schema")==1 && t.getString("scope")=="user-selected-saf-tree")
+                        val arr=t.getJSONArray("directories")
+                        val directories=(0 until arr.length()).map{ k ->
+                            val row=arr.getJSONObject(k)
+                            TreeRestoreDirectory(row.getString("path"), if(row.isNull("observedEmpty")) null else row.getBoolean("observedEmpty"))
+                        }
+                        val fs=t.getJSONArray("files")
+                        val declared=(0 until fs.length()).map{ k ->
+                            val row=fs.getJSONObject(k)
+                            TreeRestoreFile(row.getString("path"),row.getLong("size"),row.getString("mime"))
+                        }
+                        TreeRestoreManifest.validate(declared,directories,records)
+                        directories.map{it.path.removePrefix("files/")} to declared.associate{it.path to it.mime}
+                    } else {
+                        require(records.none { it.path=="files/tree" || it.path.startsWith("files/tree/") }) {"선택 폴더 매니페스트 누락"}
+                        emptyList<String>() to emptyMap<String,String>()
+                    }
+                    val settingsMeta=if(manifest.optString("scope")=="explicitly-selected-local-user"){
+                        val env=File(root,"environment.json")
+                        if(env.isFile && env.length() in 1..8_000_000 && records.any{it.path=="environment.json"}) runCatching {
+                            val e=JSONObject(env.readText())
+                            if(e.optString("scope")!="local-current-user") emptyMap<String,String>()
+                            else listOf("fontScale","accelerometerRotation").mapNotNull{k ->
+                                (e.opt(k) as? String)?.takeIf{it.length<=32}?.let{k to it}
+                            }.toMap()
+                        }.getOrDefault(emptyMap()) else emptyMap()
+                    }else emptyMap()
+                    Triple(root, records, plan to Triple(treeResult.first,treeResult.second,settingsMeta))
                 } catch (e: Exception) { root.deleteRecursively(); throw e }
                 finally { password.fill('\u0000') }
             }
@@ -269,13 +336,19 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             staging = next.first
             stagingIncremental = false
             restoredEntries = next.second
-            restorePlan = next.third
+            restorePlan = next.third.first
+            restoredTreeDirs=next.third.second.first
+            restoredTreeMime=next.third.second.second
+            safeSettingsMetadata=next.third.second.third
             val docs = restoredEntries.count { it.path.startsWith("files/") }
             val apk = restoredEntries.count { it.path.startsWith("apps/") && it.path.endsWith(".apk") }
             stage = "복원 계획 대기"
             restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 ${docs}개, APK ${apk}개. 호환 APK는 개별 승인 후 설치 요청 가능합니다. 앱 데이터·설정 자동 적용은 미지원입니다."
             status = "원본이나 대상 기기의 데이터를 변경하지 않았습니다."
-            } finally { password.fill('\u0000') }
+            } finally {
+                password.fill('\u0000')
+                if(staging!=pendingRoot) withContext(NonCancellable+Dispatchers.IO){pendingRoot.deleteRecursively()}
+            }
         }
     }
 
@@ -283,13 +356,20 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         require(!installPending)
         val input = staging ?: throw IOException("검증된 백업이 없습니다.")
         val expected = restoredEntries.filter { it.path.startsWith("files/") }
-        val (ok, failed, cleanupFailed) = withContext(Dispatchers.IO) {
+        val (ok, failed, cleanupFailed, directoryCount) = withContext(Dispatchers.IO) {
             val ctx=currentCoroutineContext()
             ctx.ensureActive()
-            require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
-            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            val dir = DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR,
-                "Relay-Restore-${UUID.randomUUID()}") ?: throw IOException("새 폴더 생성 실패")
+            val destination=SafRestoreDestination(getApplication<Application>(),tree)
+            val dir=destination.create(destination.root,DocumentsContract.Document.MIME_TYPE_DIR,"Relay-Restore-${UUID.randomUUID()}",rootFolder=true)
+            val createdFolders=mutableMapOf("" to dir)
+            fun ensureFolder(relative:String):Uri {
+                if(relative.isEmpty())return dir
+                createdFolders[relative]?.let{return it}
+                val name=relative.substringAfterLast('/');require(SafTreePolicy.safeName(name))
+                val folder=destination.create(ensureFolder(relative.substringBeforeLast('/',"")),DocumentsContract.Document.MIME_TYPE_DIR,name)
+                createdFolders[relative]=folder;return folder
+            }
+            for(relative in restoredTreeDirs.sortedBy{it.count{c->c=='/'}}){ctx.ensureActive();ensureFolder(relative)}
             var verified = 0
             var failures = 0
             var cleanup = 0
@@ -297,14 +377,15 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                 ctx.ensureActive()
                 var created:Uri?=null
                 fun cleanIncomplete() {
-                    created?.let { doc -> if (!runCatching { DocumentsContract.deleteDocument(resolver,doc) }.getOrDefault(false)) cleanup++ }
+                    created?.let { doc -> if (!destination.deleteIncomplete(doc)) cleanup++ }
                 }
                 try {
                     val source = File(input, entry.path)
-                    val originalName = if (stagingIncremental) source.name else source.name.replaceFirst(Regex("^[0-9]+-"),"")
-                    val name = BackupFileSelection.validate(originalName)
-                    val out = DocumentsContract.createDocument(resolver, dir, java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
-                        ?: throw IOException("파일 생성 실패")
+                    val relative=entry.path.removePrefix("files/");val folder=relative.substringBeforeLast('/',"")
+                    val originalName = if (stagingIncremental || folder.isNotEmpty()) source.name else source.name.replaceFirst(Regex("^[0-9]+-"),"")
+                    val knownTreeMime=restoredTreeMime[entry.path]
+                    val name = if(knownTreeMime!=null){require(SafTreePolicy.safeFile(originalName,knownTreeMime));originalName}else BackupFileSelection.validate(originalName)
+                    val out = destination.create(ensureFolder(folder), knownTreeMime ?: java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream",name)
                     created=out
                     resolver.openOutputStream(out, "w")?.use { dest -> source.inputStream().use { from ->
                         val buf=ByteArray(128 * 1024)
@@ -321,7 +402,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         }
                     } ?: throw IOException("복원 파일 읽기 실패")
                     val actual = hash.digest().joinToString("") { "%02x".format(it) }
-                    check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length)
+                    check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length && destination.matchesCreated(out))
                     created=null
                     verified++
                 } catch (e:CancellationException) {
@@ -329,10 +410,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     throw e
                 } catch (_: Exception) { failures++;cleanIncomplete() }
             }
-            Triple(verified, failures,cleanup)
+            listOf(verified, failures,cleanup,createdFolders.size-1)
         }
         stage = if (failed == 0) "파일 복원 완료" else "부분 복원"
-        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개 (미완성 파일 정리 실패 $cleanupFailed 건). 기존 파일은 변경하지 않았습니다."
+        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개 (미완성 파일 정리 실패 $cleanupFailed 건). 하위 폴더 ${directoryCount}개 확인. 수정 시각 복원은 지원되지 않습니다. 기존 파일은 변경하지 않았습니다."
     }
 
     var chain by mutableStateOf<List<Uri>>(emptyList()); private set
@@ -359,7 +440,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             val point=IncrementalArchive.restoreChain(parts.map { u -> { resolver.openInputStream(u) ?: throw IOException("백업 구성 요소 열기 실패") } },
                 password,scratch,out,(cache.usableSpace-32L*1024*1024).coerceAtLeast(0))
             require(point.index.entries.all {
-                it.path.startsWith("files/") && runCatching { BackupFileSelection.validate(it.path.removePrefix("files/")) }.isSuccess
+                it.path.startsWith("files/") && SafTreePolicy.validPath(it.path) && it.path.split('/').dropLast(1).all(SafTreePolicy::safeName) && runCatching { BackupFileSelection.validate(it.path.substringAfterLast('/')) }.isSuccess
             }) { "선택 파일 전용 증분 패키지 형식이 아닙니다." }
             return out to point
         } catch(e:Exception) { out.deleteRecursively(); throw e }
@@ -390,6 +471,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     fun createIncremental(uri:Uri,password:CharArray,complete:Boolean) {
         if(active || installPending){password.fill('\u0000');return}
         val sourceFiles=files.toList()
+        val tree=treeScan
+        treeCancelled.set(false)
         val parts=chain.toList()
         val base=incrementalPoint
         val wasReady=incrementalReady
@@ -397,7 +480,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         work("선택 파일 증분 백업") {
             try {
                 withContext(Dispatchers.IO){old?.deleteRecursively()}
-                require(complete && excludedFiles==0 && (parts.isEmpty() || (wasReady && base!=null)))
+                require(complete && excludedFiles==0 && tree?.completeForIncremental!=false && (parts.isEmpty() || (wasReady && base!=null)))
                 require(sourceFiles.map{it.name}.distinct().size==sourceFiles.size) {"동일 파일 이름은 구분할 수 없습니다."}
                 val result=withContext(Dispatchers.IO) {
                     old?.deleteRecursively()
@@ -406,8 +489,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             resolver.openInputStream(f.uri)?:throw IOException("원본 열기 실패")
                         },0L)
                     }
+                    val allSources=sources+(tree?.files?.map{f->IncrementalArchive.ApprovedSource(PortableBackup.Source(f.path,f.length,f::open),f.modifiedMillis?:0L)}?:emptyList())
                     val scope=base?.index?.scopeId?:UUID.randomUUID()
-                    val index=resolver.openOutputStream(uri,"w")?.use{IncrementalArchive.write(it,password,scope,sources,true,base)}
+                    val index=resolver.openOutputStream(uri,"w")?.use{IncrementalArchive.write(it,password,scope,allSources,true,base)}
                         ?:throw IOException("출력 파일 열기 실패")
                     val restored=chainRestore(parts+uri,password)
                     if(restored.second.index.id!=index.id || restored.second.index.digest()!=index.digest()) {
@@ -437,6 +521,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var installChoice by remember { mutableStateOf<RestoreApp?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(Unit) { while (true) { model.refreshInstallStatus(); delay(1500) } }
+    val selectTree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){ uri -> if(uri!=null)model.scanTree(uri) }
     val selectFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { model.chooseFiles(it) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null && password.length >= 12) model.createBackup(uri, password.toCharArray())
@@ -453,25 +538,29 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("백업 및 마이그레이션", style = MaterialTheme.typography.titleLarge)
         Text("현재 Relay-ADB가 설치된 기기 · 사용자 선택 파일 및 APK", style = MaterialTheme.typography.bodyMedium)
-        Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
+        Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 기본 OFF이며 아래에서 실제 활성화 상태를 확인할 수 있습니다.")
         RelayTag(model.stage, model.backupVerified)
         Text(model.status, style = MaterialTheme.typography.bodySmall)
-        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원") TextButton(model::cancel) { Text("작업 중단") } }
+        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원" || model.stage=="선택 폴더 분석" || model.stage=="복호화·무결성 검증") TextButton(model::cancel) { Text("작업 중단") } }
         HorizontalDivider()
         Text("1. 백업 유형 및 수집 대상", style = MaterialTheme.typography.titleMedium)
-        BackupMode.entries.forEach { type -> Row { RadioButton(model.mode==type,{model.chooseMode(type)},enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp)) } }
-        Text("빠른 백업은 환경·앱 목록 및 선택 파일, 앱 백업은 선택 APK, 이전용/사용자 선택 백업은 선택 파일과 APK를 포함합니다. 전체 공유 저장소 자동 수집과 앱 비공개 데이터는 미지원입니다.",style=MaterialTheme.typography.bodySmall)
+        BackupMode.entries.forEach { type -> Row(Modifier.fillMaxWidth().selectable(selected=model.mode==type,onClick={model.chooseMode(type)},enabled=!model.active,role=Role.RadioButton)) { RadioButton(model.mode==type,null,enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp,bottom=12.dp)) } }
+        Text("빠른 백업은 환경·앱 목록 및 선택 파일, 앱 백업은 선택 APK, 이전용/사용자 선택 백업은 선택 파일과 APK를 포함합니다. 승인 범위 전체 백업에서는 현재 사용자의 읽기 가능한 사용자 APK 전체를 명시적으로 선택하고 승인한 폴더만 수집합니다. 전체 공유 저장소 강제 수집과 앱 비공개 데이터는 미지원입니다.",style=MaterialTheme.typography.bodySmall)
         OutlinedButton({ selectFiles.launch(arrayOf("image/*","video/*","audio/*","application/*","text/*")) }, enabled = !model.active && model.mode!=BackupMode.APPLICATION) { Text("파일 직접 선택") }
         Text("파일 ${model.files.size}개 · ${model.files.sumOf { it.bytes }} B")
+        OutlinedButton({selectTree.launch(null)},enabled=!model.active && model.mode!=BackupMode.APPLICATION){Text("폴더 전체 선택 및 범위 분석")}
+        model.treeScan?.let{t->Text("선택 폴더: ${t.files.size}개 파일 · ${t.directories.size}개 디렉터리 · ${t.files.sumOf{it.length}} B · 제외 ${t.skips.size}건");TextButton(model::clearTree,enabled=!model.active){Text("폴더 선택 취소")}}
+        Text("폴더는 숨김·비공개·인증정보로 보이는 경로를 제외합니다. 선택 폴더 안에 민감한 내용이 있는지 직접 확인하세요.",style=MaterialTheme.typography.bodySmall)
         OutlinedButton(model::scan, enabled = !model.active) { Text("설치 앱 분석") }
         model.inventory?.let { inv ->
             Text("조회 앱 ${inv.apps.size}개 · 선택 ${model.selectedApps.size}개 · APK ${inv.apps.filter{it.packageName in model.selectedApps}.sumOf{it.apkBytes}} B")
+            if(model.mode==BackupMode.FULL_ACCESSIBLE) OutlinedButton(model::chooseAllReadableApps,enabled=!model.active){Text("현재 사용자 읽기 가능한 앱 전체 선택")}
             OutlinedTextField(query, { query = it }, label = { Text("앱 이름 / 패키지 검색") }, modifier = Modifier.fillMaxWidth())
             val visibleApps = remember(inv,query){inv.apps.filter { it.label.contains(query,true)||it.packageName.contains(query,true) }}
             LazyColumn(Modifier.fillMaxWidth().height(320.dp)) { items(visibleApps,key={it.packageName}) { app ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     BackupAppIcon(app.packageName)
-                    Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"}", style = MaterialTheme.typography.labelSmall) }
+                    Column(Modifier.weight(1f).padding(start=8.dp)) { Text(app.label); Text(app.packageName, style = MaterialTheme.typography.bodySmall); Text("${app.apkBytes} B · ${if (app.system) "시스템" else "사용자"} · Android 백업 플래그 ${app.androidAllowBackup?.let{if(it)"허용 표시" else "비허용 표시"}?:"미확인"}", style = MaterialTheme.typography.labelSmall) }
                     Checkbox(app.packageName in model.selectedApps, { model.chooseApp(app.packageName, it) }, enabled = !model.active && model.mode!=BackupMode.QUICK && app.apkComplete && !app.system)
                 }
             }
@@ -482,9 +571,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("2. 암호화 및 저장", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(password, { password = it }, label = { Text("복구 암호") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = !model.active, modifier = Modifier.fillMaxWidth())
         Text("복구 암호를 잊으면 복원할 수 없습니다. Android 파일 선택기에서 지원되는 저장소(Google Drive 포함)로 보낼 수 있습니다. 직접 Drive API 연결은 별도 OAuth 설정이 필요합니다.")
-        Button({ confirm = true }, enabled = !model.active && password.length >= 12 && (model.mode!=BackupMode.APPLICATION || model.selectedApps.isNotEmpty()), modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
+        Button({ confirm = true }, enabled = !model.active && password.length >= 12 && (model.mode!=BackupMode.APPLICATION || model.selectedApps.isNotEmpty()) && (model.mode!=BackupMode.FULL_ACCESSIBLE || model.inventory!=null), modifier = Modifier.fillMaxWidth()) { Text("암호화 백업 만들기") }
         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("백업 범위 확인") },
-            text = { Text("현재 기기, ${model.mode.title}, 파일 ${if(model.mode==BackupMode.APPLICATION)0 else model.files.size}개, 사용자 앱 APK ${if(model.mode==BackupMode.QUICK)0 else model.selectedApps.size}개 및 환경 정보, 조회한 앱 목록. 계정·인증 정보가 포함된 파일을 선택하지 않았는지 확인하세요. 선택한 저장소로 암호화하여 저장합니다.") },
+            text = { Text("현재 기기, ${model.mode.title}, 파일 ${if(model.mode==BackupMode.APPLICATION)0 else model.files.size}개, 사용자 앱 APK ${if(model.mode==BackupMode.QUICK)0 else model.selectedApps.size}개 및 선택 폴더 ${if(model.mode==BackupMode.APPLICATION)0 else model.treeScan?.files?.size?:0}개 파일, 환경 정보, 조회한 앱 목록. 계정·인증 정보가 포함된 파일을 선택하지 않았는지 확인하세요. 선택한 저장소로 암호화하여 저장합니다.") },
             confirmButton = { TextButton({ confirm = false; save.launch("Relay-${UUID.randomUUID()}.relayenv") }) { Text("저장 위치 선택") } },
             dismissButton = { TextButton({ confirm = false }) { Text("취소") } })
         HorizontalDivider()
@@ -506,6 +595,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
             OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }
         }
+        SafeSettingRestorePanel(model.safeSettingsMetadata,model.active || model.installPending || drive.active || relay.busy)
+        ScheduledBackupPanel()
         IncrementalBackupPanel(model,drive.active || relay.busy || model.installPending)
         RemoteBackupPanel(relay, model.active || drive.active || model.installPending)
         HorizontalDivider()
@@ -576,7 +667,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     TextButton(model::resetChain,enabled=!model.active&&!blocked){Text("체인 선택 초기화")}
     OutlinedTextField(password,{password=it},label={Text("체인 공통 복구 암호")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth(),enabled=!model.active&&!blocked)
     OutlinedButton({model.verifyChain(password.toCharArray());password=""},enabled=!model.active&&!blocked&&model.chain.isNotEmpty()&&password.length>=12){Text("선택 체인 전체 검증 및 복원 준비")}
-    Text("상단에서 선택한 사용자 파일 ${model.files.size}개가 이번 스냅샷 전체입니다. 제외 ${model.excludedFiles}개.")
+    Text("상단에서 선택한 사용자 파일 ${model.files.size+(model.treeScan?.files?.size?:0)}개가 이번 스냅샷 전체입니다. 제외 ${model.excludedFiles+(model.treeScan?.skips?.size?:0)}개.")
     Row {Checkbox(complete,{complete=it},enabled=!model.active&&!blocked);Text("이 목록이 이번 스냅샷의 전체 범위이며, 누락 파일은 다음 복원 지점에서만 제외됨을 확인합니다.") }
-    Button({write.launch("Relay-Incremental-${UUID.randomUUID()}.relaybackup")},enabled=!model.active&&!blocked&&complete&&model.excludedFiles==0&&password.length>=12&&(model.chain.isEmpty()||model.incrementalReady)){Text(if(model.chain.isEmpty())"첫 완전 백업 만들기" else "변경된 파일만 증분 저장")}
+    Button({write.launch("Relay-Incremental-${UUID.randomUUID()}.relaybackup")},enabled=!model.active&&!blocked&&complete&&model.excludedFiles==0&&model.treeScan?.completeForIncremental!=false&&password.length>=12&&(model.chain.isEmpty()||model.incrementalReady)){Text(if(model.chain.isEmpty())"첫 완전 백업 만들기" else "변경된 파일만 증분 저장")}
 }

@@ -21,6 +21,10 @@ class BackupDeviceTest {
         assertEquals(1, export.apps.size)
         assertTrue(export.sources.isNotEmpty())
         assertEquals(own.apkCount, export.sources.size)
+        assertEquals(1,export.icons.size)
+        val png=export.icons.single().open().use{it.readBytes()}
+        assertTrue(png.size>8 && png.copyOfRange(0,8).contentEquals(byteArrayOf(0x89.toByte(),0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a)))
+        assertNotNull(own.androidAllowBackup)
         val fixture = "Relay-ADB isolated emulator fixture only\n".toByteArray()
         val sourceFile=File(context.cacheDir,"relay-source-fixture.txt").apply{writeBytes(fixture)}
         val originalHash=DriveProtocol.sha256(sourceFile)
@@ -31,7 +35,7 @@ class BackupDeviceTest {
             source("environment.json", DeviceEnvironmentScanner.scan(context).toJson().toString().toByteArray()),
             source("apps-index.json", export.indexJson().toString().toByteArray()),
             PortableBackup.Source("files/0-fixture.txt",sourceFile.length()){sourceFile.inputStream()}
-        ) + export.sources.map { PortableBackup.Source(it.path,it.length,it::open) }
+        ) + (export.sources+export.icons).map { PortableBackup.Source(it.path,it.length,it::open) }
         val password = "synthetic-fixture-only".toCharArray()
         val packageFile = File(context.cacheDir,"relay-fixture.relayenv")
         val staging = File(context.cacheDir,"test-fixture-restore")

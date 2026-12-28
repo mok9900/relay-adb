@@ -11,6 +11,7 @@ import org.json.JSONObject
 
 /** Tokens and session URLs are credentials: never include them in logs or UI. */
 class DriveAuthorizationRequired : IOException("Google Drive authorization required")
+class DriveDownloadIntegrityFailure : IOException("Downloaded package checksum mismatch")
 class DriveSessionExpired : IOException("Upload session expired; reconcile selected folder before restarting")
 class DriveHttpFailure(val status: Int) : IOException("Google Drive HTTP $status")
 class DriveResponse(val status: Int, val headers: Map<String, String>, val body: ByteArray) {
@@ -220,6 +221,19 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
         }
         return DriveProtocol.id(item.getString("id"))
     }
+    /** Fresh metadata must agree with the user's reselected folder and listed encrypted file. */
+    fun verifyDownloadTarget(record: DriveDownloadRecord) {
+        require(record.accountBinding == accountBinding())
+        val user = account()
+        require(user.getString("permissionId") == record.accountBinding) { "Account changed" }
+        val item=success(request("GET",URI(base+"files/"+DriveProtocol.id(record.fileId)+"?fields=id,size,sha256Checksum,parents,trashed,mimeType,appProperties&supportsAllDrives=true"))).json()
+        val parents=item.getJSONArray("parents")
+        require(item.getString("id")==record.fileId && !item.getBoolean("trashed") &&
+            item.getString("mimeType")=="application/octet-stream" &&
+            item.getJSONObject("appProperties").getString("relayBackup")=="1" &&
+            item.getString("size").toLong()==record.bytes && item.getString("sha256Checksum")==record.sha256 &&
+            (0 until parents.length()).any { parents.getString(it)==record.folderId }) { "Selected Drive object changed" }
+    }
     /** stage is a private per-job partial file chosen by the caller, never an existing user file.
      * Every response is bounded, and no range is appended before its length/header is checked. */
     fun download(fileId: String, stage: File, bytes: Long, sha256: String,
@@ -243,6 +257,6 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
                 progress(pos,bytes)
             }
         }
-        if (DriveProtocol.sha256(stage) != sha256) throw IOException("Downloaded package checksum mismatch")
+        if (DriveProtocol.sha256(stage) != sha256) throw DriveDownloadIntegrityFailure()
     }
 }

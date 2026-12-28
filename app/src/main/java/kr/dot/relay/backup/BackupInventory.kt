@@ -105,7 +105,8 @@ data class BackupApp(
     val minimumSdk: Int, val targetSdk: Int, val apkBytes: Long, val apkComplete: Boolean,
     val updatedSystem: Boolean, val installed: Boolean, val installSource: String?,
     val updateTime: Long, val permissions: List<AppPermissionObservation>,
-    val apkCount: Int, val nativeAbis: Set<String>? = null
+    val apkCount: Int, val nativeAbis: Set<String>? = null,
+    val androidAllowBackup: Boolean? = null, val debuggable: Boolean? = null
 ) {
     fun toJson() = JSONObject().put("packageName", packageName).put("label", label)
         .put("versionCode", versionCode).put("versionName", versionName ?: JSONObject.NULL)
@@ -117,7 +118,10 @@ data class BackupApp(
         .put("permissions", JSONArray(permissions.map {
             JSONObject().put("name", it.name).put("granted", it.granted ?: JSONObject.NULL)
         }))
-        .put("appData", "not collected; official export or account recovery required")
+        .put("androidAllowBackup", androidAllowBackup ?: JSONObject.NULL).put("debuggable", debuggable ?: JSONObject.NULL)
+        .put("appData", if(system) "manufacturer environment / official export required (not collected)"
+            else "APK only; app data not collected; official app export, system transfer or reauthentication required")
+        .put("appDataRestoreVerified", false)
 }
 
 data class AppInventory(val apps: List<BackupApp>, val exclusions: List<String>) {
@@ -132,13 +136,14 @@ data class ApkExportSource(
 }
 
 data class ApplicationExport(
-    val apps: List<BackupApp>, val sources: List<ApkExportSource>, val exclusions: List<String>
+    val apps: List<BackupApp>, val sources: List<ApkExportSource>, val exclusions: List<String>,
+    val icons: List<ApkExportSource> = emptyList()
 ) {
     fun indexJson() = JSONObject().put("scope", "local-current-user-selected")
         .put("apps", JSONArray(apps.map { app ->
             app.toJson().put("apkPaths", JSONArray(sources.filter {
                 it.path.startsWith("apps/${app.packageName}/")
-            }.map { it.path }))
+            }.map { it.path })).put("iconPath", icons.firstOrNull { it.path=="icons/${app.packageName}.png" }?.path ?: JSONObject.NULL)
         })).put("exclusions", JSONArray(exclusions))
 }
 
@@ -177,7 +182,8 @@ class ApplicationBackupEngine(context: Context) {
             files.sumOf { it.length() }, complete, a.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0,
             a.flags and ApplicationInfo.FLAG_INSTALLED != 0,
             runCatching { pm.getInstallSourceInfo(p.packageName).installingPackageName }.getOrNull(),
-            p.lastUpdateTime, perms, paths.size)
+            p.lastUpdateTime, perms, paths.size, androidAllowBackup = a.flags and ApplicationInfo.FLAG_ALLOW_BACKUP != 0,
+            debuggable = a.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
         return Snapshot(record, files, complete)
     }
 
@@ -215,10 +221,26 @@ class ApplicationBackupEngine(context: Context) {
         }
     }.toSet()
 
+    /** Render an actual package resource only; never replace an unavailable icon with a fabricated one. */
+    private fun renderIcon(name:String):ByteArray? {
+        val info=pm.getApplicationInfo(name,0)
+        if(info.icon==0)return null
+        val resources=pm.getResourcesForApplication(info)
+        val drawable=resources.getDrawable(info.icon,null).mutate()
+        val bitmap=android.graphics.Bitmap.createBitmap(96,96,android.graphics.Bitmap.Config.ARGB_8888)
+        return try {
+            drawable.setBounds(0,0,96,96);drawable.draw(android.graphics.Canvas(bitmap))
+            val out=java.io.ByteArrayOutputStream()
+            if(!bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out))null
+            else out.toByteArray().takeIf{it.isNotEmpty()&&it.size<=128*1024}
+        } finally {bitmap.recycle()}
+    }
+
     /** User-selected packages only. Unreadable split and unknown signer reject whole APK set. */
     fun prepare(selected: Set<String>): ApplicationExport {
         val apps = mutableListOf<BackupApp>()
         val sources = mutableListOf<ApkExportSource>()
+        val icons = mutableListOf<ApkExportSource>()
         val exclusions = mutableListOf("Private app data and authentication material are excluded; use official app export.")
         selected.sorted().forEach { name ->
             if (!ApkExportPolicy.validPackage(name)) {
@@ -246,8 +268,19 @@ class ApplicationBackupEngine(context: Context) {
                 }
                 apps += s.app.copy(nativeAbis = abis)
                 sources += entries
+                // Re-read the resource just-in-time; do not retain all selected icon pixels in RAM.
+                val png=runCatching{renderIcon(name)}.getOrNull()
+                if(png==null)exclusions += "$name: package icon resource unavailable"
+                else {
+                    val bytes=png.size.toLong();val hash=ApkExportPolicy.signerDigest(png)
+                    icons += ApkExportSource("icons/$name.png",bytes){
+                        val fresh=requireNotNull(renderIcon(name)){"Package icon unavailable; rescan"}
+                        require(fresh.size.toLong()==bytes && ApkExportPolicy.signerDigest(fresh)==hash){"Package icon changed; rescan"}
+                        fresh.inputStream()
+                    }
+                }
             }.onFailure { exclusions += "$name: complete APK set unavailable or changed" }
         }
-        return ApplicationExport(apps, sources, exclusions)
+        return ApplicationExport(apps, sources, exclusions, icons)
     }
 }
