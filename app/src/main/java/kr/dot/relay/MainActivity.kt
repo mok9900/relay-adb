@@ -109,7 +109,7 @@ private enum class Screen(val label: String) {
                         Screen.Apps -> PackageWorkspace(model)
                         Screen.Terminal -> TerminalScreen(model)
                         Screen.Logs -> LogsScreen(model)
-                        Screen.Updates -> UpdateCenter(expert = model.expert) { backup.active || model.busy || model.scanning || model.terminalOpen || model.device != null }
+                        Screen.Updates -> UpdateCenter(expert = model.expert) { backup.active || backup.installPending || model.busy || model.scanning || model.terminalOpen || model.device != null }
                         Screen.Settings -> SettingsScreen(model, theme, onTheme)
                         Screen.Backup -> BackupCenter(backup)
                     }

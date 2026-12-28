@@ -51,7 +51,18 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var backupVerified by mutableStateOf(false); private set
     var restoreSummary by mutableStateOf(""); private set
     var restorePlan by mutableStateOf<RestorePlan?>(null); private set
-    init { val started = System.currentTimeMillis(); viewModelScope.launch(Dispatchers.IO) { getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.lastModified() < started && it.name.matches(Regex("relay-restore-[0-9a-f-]{36}")) }?.forEach { it.deleteRecursively() } } }
+    var installMessage by mutableStateOf(BackupPackageInstaller.message(app)); private set
+    var installPending by mutableStateOf(BackupPackageInstaller.pending(app)); private set
+    fun refreshInstallStatus() { installPending = BackupPackageInstaller.pending(getApplication<Application>()); installMessage = BackupPackageInstaller.message(getApplication<Application>()) }
+    fun cancelInstall() = work("설치 세션 종료") { withContext(Dispatchers.IO) { BackupPackageInstaller.cancel(getApplication<Application>()) }; refreshInstallStatus(); stage = "대기" }
+    fun install(app: RestoreApp) = work("APK 설치 요청") {
+        val root = staging ?: error("검증된 백업이 없습니다.")
+        require(restorePlan?.items?.any { it.app == app && it.status == RestoreStatus.INSTALL_CANDIDATE } == true && restorePlan?.hasCapacity == true)
+        val copies = restoredEntries.toList()
+        withContext(Dispatchers.IO) { BackupPackageInstaller.request(getApplication<Application>(), app, root, copies) }
+        refreshInstallStatus(); stage = "Android 설치 승인 대기"
+    }
+    init { viewModelScope.launch(Dispatchers.IO) { getApplication<Application>().cacheDir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("relay-restore-[0-9a-f-]{36}")) }?.forEach { it.deleteRecursively() } } }
     private var staging: File? = null
     private var restoredEntries: List<PortableBackup.Entry> = emptyList()
     val canExportFiles: Boolean get() = staging != null && restoredEntries.any { it.path.startsWith("files/") }
@@ -97,14 +108,13 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         }
         files = chosen
         stage = "대기"
-        status = "선택 파일 ${chosen.size}개 · 제외 $skipped개 (유형, 접근 또는 크기 제한)."
+        status = "선택 파일 ${chosen.size}개 · 제외 ${skipped}개 (유형, 접근 또는 크기 제한)."
     }
     fun createBackup(uri: Uri, password: CharArray) {
         if (active) { password.fill('\u0000'); return }
         backupVerified = false
         val cut = files.toList()
         val packages = selectedApps.toSet()
-        val scanned = inventory
         work("암호화·저장") {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -129,9 +139,6 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         json("environment.json", device.toJson().toString()),
                         json("apps-index.json", export.indexJson().toString())
                     )
-                    if (scanned != null) sources += json("local-inventory.json", scanned.toJson().toString())
-                    val prefs = getApplication<Application>().getSharedPreferences("appearance", android.content.Context.MODE_PRIVATE)
-                    sources += json("relay-appearance.json", JSONObject().put("theme", prefs.getString("theme", "SYSTEM")).toString())
                     cut.forEachIndexed { i, f ->
                         sources += PortableBackup.Source("files/$i-${f.name}", f.bytes) {
                             resolver.openInputStream(f.uri) ?: throw IOException("선택 파일 열기 실패")
@@ -210,7 +217,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             val docs = restoredEntries.count { it.path.startsWith("files/") }
             val apk = restoredEntries.count { it.path.startsWith("apps/") && it.path.endsWith(".apk") }
             stage = "복원 계획 대기"
-            restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 $docs개, APK $apk개. 앱 재설치·데이터·설정 자동 적용은 아직 지원하지 않습니다."
+            restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 ${docs}개, APK ${apk}개. 호환 APK는 개별 승인 후 설치 요청 가능합니다. 앱 데이터·설정 자동 적용은 미지원입니다."
             status = "원본이나 대상 기기의 데이터를 변경하지 않았습니다."
         }
     }
@@ -250,10 +257,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             verified to failures
         }
         stage = if (failed == 0) "파일 복원 완료" else "부분 복원"
-        status = "체크섬 확인 $ok/${expected.size}개, 실패 $failed개. 기존 파일은 변경하지 않았습니다."
+        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개. 기존 파일은 변경하지 않았습니다."
     }
     fun discard() {
-        if (active) return
+        if (active || installPending) return
         staging?.deleteRecursively()
         staging = null; restoredEntries = emptyList(); restoreSummary = ""; restorePlan = null
     }
@@ -264,6 +271,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var installChoice by remember { mutableStateOf<RestoreApp?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) { while (true) { model.refreshInstallStatus(); delay(1500) } }
     val selectFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { model.chooseFiles(it) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null && password.length >= 12) model.createBackup(uri, password.toCharArray())
@@ -313,12 +323,17 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("3. 복원", style = MaterialTheme.typography.titleMedium)
         OutlinedButton({ open.launch(arrayOf("*/*")) }, enabled = !model.active && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("백업 열기 및 전체 검증") }
         if (model.restoreSummary.isNotBlank()) Text(model.restoreSummary)
+        if (model.installMessage.isNotBlank()) Text(model.installMessage)
+        if (model.installPending) OutlinedButton(model::cancelInstall, enabled = !model.active) { Text("설치 세션 취소") }
+        if (!context.packageManager.canRequestPackageInstalls()) OutlinedButton({ runCatching { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.packageName))) } }) { Text("Android 앱 설치 요청 설정") }
         model.restorePlan?.let { plan ->
             Text("호환성 검사 · 필요 ${plan.requiredBytes} B / 여유 ${plan.availableBytes} B")
             plan.items.forEach { decision ->
                 Text("${decision.app.packageName}: ${decision.status} · ${decision.reason}", style = MaterialTheme.typography.bodySmall)
+                if (decision.status == RestoreStatus.INSTALL_CANDIDATE) OutlinedButton({ installChoice = decision.app }, enabled = plan.hasCapacity && !model.active && !model.installPending) { Text("APK 설치 요청") }
             }
         }
+        installChoice?.let { app -> AlertDialog(onDismissRequest = { installChoice = null }, title = { Text("APK 설치 확인") }, text = { Text("${app.packageName} · 버전 ${app.versionCode}. Android 설치 화면의 승인이 필요합니다. 앱 내부 데이터는 복원하지 않으며 시스템 앱 및 Relay-ADB 자체는 제외합니다.") }, confirmButton = { TextButton({ installChoice = null; model.install(app) }) { Text("설치 요청") } }, dismissButton = { TextButton({ installChoice = null }) { Text("취소") } }) }
         if (model.canExportFiles) {
             Button({ output.launch(null) }, enabled = !model.active) { Text("새 폴더에 파일 복원") }
             OutlinedButton(model::discard, enabled = !model.active) { Text("임시 복원 데이터 지우기") }

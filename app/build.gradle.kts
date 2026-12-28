@@ -19,6 +19,7 @@ android {
         applicationId = if (relayParallel) "$appBaseId.parallel" else appBaseId
         manifestPlaceholders["relayAppLabel"] = if (relayParallel) "Relay ADB · 병행 테스트" else "Relay ADB"
         minSdk = 30
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
         versionCode = releaseCode
         versionName = releaseName
@@ -58,4 +59,6 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

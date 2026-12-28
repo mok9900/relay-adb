@@ -89,6 +89,12 @@ jobs:
         run: |
           timeout 300 bash -c 'until [[ "$(adb -s emulator-5562 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do kill -0 "$RELAY_EMU_PID" || { cat ui-evidence/boot.log; exit 12; }; sleep 4; done'
           bash qa/ui-smoke.sh
+      - name: Instrumented fixture backup and restore
+        run: |
+          ANDROID_SERIAL=emulator-5562 ./gradlew :app:connectedDebugAndroidTest
+          adb -s emulator-5562 exec-out run-as kr.dot.relay cat cache/relay-fixture.relayenv > ui-evidence/relay-fixture.relayenv
+          test -s ui-evidence/relay-fixture.relayenv
+          sha256sum ui-evidence/relay-fixture.relayenv > ui-evidence/fixture-sha256.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
