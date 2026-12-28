@@ -1,3 +1,7 @@
+# Historical development notes — #70
+
+For the current complete section-by-section status and actual validation, see [REQUIREMENT-70-FULL-TRACEABILITY.md](REQUIREMENT-70-FULL-TRACEABILITY.md) and [BACKUP-MIGRATION-STATUS.md](BACKUP-MIGRATION-STATUS.md). The historical entries below describe earlier candidates, not the final test result.
+
 # Requirement 70 traceability — preview candidate
 | Requirement | Implemented entry point | Status / remaining limitation |
 |---|---|---|
