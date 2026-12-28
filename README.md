@@ -52,3 +52,8 @@ Relay ADB source: Apache License 2.0, see [LICENSE](LICENSE). Third-party projec
 - [암호화 파일 형식](docs/PORTABLE-BACKUP-V1.md) / [증분 아카이브](docs/BACKUP-INCREMENTAL-ARCHIVES.md)
 - [Drive 연동](docs/backup/DRIVE.md) / [복원 호환성](docs/RESTORE-COMPATIBILITY.md)
 - [검증 범위 및 한계](docs/BACKUP-MIGRATION-STATUS.md)
+
+## 0.2.6 continuation
+- [세부 폴더 백업](docs/backup-saf-tree.md)
+- [자동 백업](docs/BACKUP-SCHEDULED.md)
+- [PC 암호화 패키지 검증](docs/backup/HOST-PACKAGE.md)

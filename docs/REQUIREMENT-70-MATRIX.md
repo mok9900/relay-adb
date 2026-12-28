@@ -19,3 +19,6 @@
 | 70.24 | Explicit file, account, directory and install consent | Native private credential store untouched; no live user data in CI |
 | 70.25 | JUnit, Python, API30 emulator instrumented fixture | CI evidence attached to PR; real Drive/Samsung/VMOS, large transfer, process recovery and other emulator testing still required |
 | 70.26 | source, format docs, test fixture, PR #6 | Release gated by CI and existing certificate; not full completion |
+
+### 0.2.6 candidate additions
+SAF directory tree scan, encrypted directory index and new-folder path restoration; explicit scheduled selected-file backups through JobScheduler with Keystore-encrypted configuration; separate Python v1/v2 authentication/extraction and actual Android fixture cross-read step. Device-side scheduler, third-party document providers, real Google consent and private app data import remain independent gates. Empty directory preservation applies to full tree archives, not file-only incremental chain.

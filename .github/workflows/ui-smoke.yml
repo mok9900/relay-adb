@@ -99,6 +99,21 @@ jobs:
           sha256sum ui-evidence/relay-fixture.relayenv | tee ui-evidence/fixture-sha256.txt
           cp -r app/build/outputs/androidTest-results/connected ui-evidence/androidTest-results
           python3 qa/report_tests.py ui-evidence/androidTest-results | tee ui-evidence/instrumentation-summary.json
+      - name: Independently verify Android-produced package on PC
+        run: |
+          python3 -m pip install -r companion/requirements.txt
+          PYTHONPATH=companion python3 - <<'PY' | tee ui-evidence/host-cross-read.json
+          from relay_package import verify, stage_extract
+          from pathlib import Path
+          import json, tempfile
+          package=Path("ui-evidence/relay-fixture.relayenv")
+          with tempfile.TemporaryDirectory() as tmp:
+              report=verify(package,"synthetic-fixture-only",2*1024**3)
+              stage,restored=stage_extract(package,"synthetic-fixture-only",2*1024**3,Path(tmp))
+              assert report==restored
+              assert (stage/"files/0-fixture.txt").read_bytes()==b"Relay-ADB isolated emulator fixture only\n"
+              print(json.dumps({"hostCrossRead":True,"files":report["files"],"envelope":report["version"]}))
+          PY
       - name: Verify actual Android APK installation (isolated synthetic fixture)
         run: bash qa/backup-install-smoke.sh
       - name: Exercise native snapshot console (disposable emulator)
