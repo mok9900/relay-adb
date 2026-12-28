@@ -138,7 +138,7 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
     private fun enc(value: String) = URLEncoder.encode(value,"UTF-8")
     fun folder(folderId: String): JSONObject {
         val item = success(request("GET",URI(base+"files/"+DriveProtocol.id(folderId)+"?fields=id,name,mimeType,trashed,capabilities(canAddChildren)&supportsAllDrives=true"))).json()
-        require(item.getString("mimeType") == "application/vnd.google-apps.folder" && !item.optBoolean("trashed"))
+        require(item.getString("id") == folderId && item.getString("mimeType") == "application/vnd.google-apps.folder" && !item.optBoolean("trashed"))
         require(item.optJSONObject("capabilities")?.optBoolean("canAddChildren") == true) { "Selected folder is not writable" }
         return item
     }
@@ -214,25 +214,31 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
         throw IOException("Upload requires final server confirmation")
     }
     /** Verify server's content metadata before recording completion locally. */
-    fun verifyUpload(response: DriveResponse, artifact: DriveEncryptedArtifact): String {
+    fun verifyUpload(response: DriveResponse, artifact: DriveEncryptedArtifact, session: DriveUploadSession): String {
+        require(session.accountBinding == accountBinding() && session.bytes == artifact.bytes && session.sha256 == artifact.sha256)
         val item = success(response).json()
         require(item.getString("size").toLong() == artifact.bytes && item.getString("sha256Checksum") == artifact.sha256) {
             "Uploaded Drive object size/checksum mismatch"
         }
-        return DriveProtocol.id(item.getString("id"))
+        val id = DriveProtocol.id(item.getString("id"))
+        verifyRemoteObject(session.accountBinding, session.folderId, id, artifact.bytes, artifact.sha256)
+        return id
     }
     /** Fresh metadata must agree with the user's reselected folder and listed encrypted file. */
     fun verifyDownloadTarget(record: DriveDownloadRecord) {
-        require(record.accountBinding == accountBinding())
+        verifyRemoteObject(record.accountBinding, record.folderId, record.fileId, record.bytes, record.sha256)
+    }
+    private fun verifyRemoteObject(binding: String, folderId: String, fileId: String, bytes: Long, sha: String) {
+        require(binding == accountBinding())
         val user = account()
-        require(user.getString("permissionId") == record.accountBinding) { "Account changed" }
-        val item=success(request("GET",URI(base+"files/"+DriveProtocol.id(record.fileId)+"?fields=id,size,sha256Checksum,parents,trashed,mimeType,appProperties&supportsAllDrives=true"))).json()
+        require(user.getString("permissionId") == binding) { "Account changed" }
+        val item=success(request("GET",URI(base+"files/"+DriveProtocol.id(fileId)+"?fields=id,size,sha256Checksum,parents,trashed,mimeType,appProperties&supportsAllDrives=true"))).json()
         val parents=item.getJSONArray("parents")
-        require(item.getString("id")==record.fileId && !item.getBoolean("trashed") &&
+        require(item.getString("id")==fileId && !item.getBoolean("trashed") &&
             item.getString("mimeType")=="application/octet-stream" &&
             item.getJSONObject("appProperties").getString("relayBackup")=="1" &&
-            item.getString("size").toLong()==record.bytes && item.getString("sha256Checksum")==record.sha256 &&
-            (0 until parents.length()).any { parents.getString(it)==record.folderId }) { "Selected Drive object changed" }
+            item.getString("size").toLong()==bytes && item.getString("sha256Checksum")==sha &&
+            (0 until parents.length()).any { parents.getString(it)==folderId }) { "Selected Drive object changed" }
     }
     /** stage is a private per-job partial file chosen by the caller, never an existing user file.
      * Every response is bounded, and no range is appended before its length/header is checked. */

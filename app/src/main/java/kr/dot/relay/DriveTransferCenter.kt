@@ -103,6 +103,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
             try { operation() }
             catch (e: CancellationException) { status = "중단됨. 같은 세션에서 다시 시작할 수 있습니다."; throw e }
             catch (e: WifiTransferRequired) { status = "Wi-Fi 전용 설정에 따라 전송 중단. Wi-Fi 연결 후 재개하세요." }
+            catch (e: DriveHttpFailure) { status = driveFailureHint(e) }
             catch (e: DriveAuthorizationRequired) { status = "Google 승인 갱신 필요. 같은 계정과 폴더로 다시 연결하세요." }
             catch (e: Exception) { status = "작업 실패 (${e.javaClass.simpleName}). 원본을 변경하지 않았습니다." }
             finally { active = false }
@@ -120,6 +121,10 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         if (active) return
         destination?.disconnect(); destination=null; provider = null; connected=false; rows = emptyList()
+        account = ""; folderId = ""; folderName = ""
+        if (!vaultPending && !vaultBlocked) {
+            staged?.delete(); staged = null; artifact = null; session = null
+        }
         nextPage = null; moreAvailable = false; downloadedVerified=false;hasDownload=false;downloadRow=null;status = "앱에서 Drive 연결 정보 제거 완료. 암호화된 중단 파일은 명시적 정리 전까지 유지."
     }
     fun stop() { job?.cancel() }
@@ -155,6 +160,8 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     }
     fun prepare(uri: Uri, password: CharArray) {
         if (active || !vaultReady || vaultPending || vaultBlocked) { password.fill('\u0000'); return }
+        // A failed replacement must never leave the preceding file available to send.
+        staged?.delete(); staged = null; artifact = null; session = null
         work("선택 패키지 인증") {
             val result = withContext(Dispatchers.IO) {
                 val f = temp()
@@ -194,7 +201,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         val result = withContext(Dispatchers.IO) {
             val ctx = currentCoroutineContext()
             val response = p.upload(uploadSession,a,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
-            p.verifyUpload(response,a)
+            p.verifyUpload(response,a,uploadSession)
         }
         withContext(Dispatchers.IO){vault.clear()}
         savedPending=null;vaultPending=false;session = null; artifact = null; staged?.delete(); staged=null

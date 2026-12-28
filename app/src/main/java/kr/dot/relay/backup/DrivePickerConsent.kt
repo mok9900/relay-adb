@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Boolean = true) {
     val context = LocalContext.current
+    DriveSetup()
     val gms = remember(context) { com.google.android.gms.common.GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) }
     if (gms != com.google.android.gms.common.ConnectionResult.SUCCESS) {
         Text("Google Play 서비스가 없어 직접 Drive 연결을 이용할 수 없습니다. Android 파일 선택기 또는 PC를 사용하세요.")
@@ -46,10 +47,10 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
             if (!accepted) selection?.disconnect()
         }
     }
-    fun failure() {
+    fun failure(e: Exception? = null) {
         if (!alive) return
         busy = false
-        message = "Drive 폴더 접근을 확인하지 못했어요. Google Play 서비스, OAuth 클라이언트 등록 또는 권한을 확인하세요."
+        message = driveFailureHint(e)
     }
     fun readResult(result: AuthorizationResult) {
         if (!alive) return
@@ -61,7 +62,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
             return
         }
         val consent = try { DriveConsent.accept(result.accessToken,result.grantedScopes.orEmpty()) }
-        catch (_: Exception) { failure(); return }
+        catch (e: Exception) { failure(e); return }
         scope.launch {
             try {
                 val selected = withContext(Dispatchers.IO) {
@@ -79,8 +80,8 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
                 busy = false
             } catch (e: CancellationException) {
                 consent.disconnect(); throw e
-            } catch (_: Exception) {
-                consent.disconnect(); failure()
+            } catch (e: Exception) {
+                consent.disconnect(); failure(e)
             }
         }
     }
@@ -90,7 +91,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
             message = "Google Drive 동의 또는 폴더 선택이 취소됐어요."
         } else {
             try { readResult(client.getAuthorizationResultFromIntent(activityResult.data!!)) }
-            catch (_: Exception) { failure() }
+            catch (e: Exception) { failure(e) }
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -118,10 +119,10 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
                         val pending = result.pendingIntent
                         if (pending == null) failure() else try {
                             launcher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                        } catch (_: Exception) { failure() }
+                        } catch (e: Exception) { failure(e) }
                     } else readResult(result)
-                }.addOnFailureListener { failure() }.addOnCanceledListener { failure() }
-            } catch (_: Exception) { failure() }
+                }.addOnFailureListener { failure(it) }.addOnCanceledListener { failure() }
+            } catch (e: Exception) { failure(e) }
         }) { Text(if (busy) "확인 중…" else "Google 계정 및 폴더 선택") }
         selection?.let { destination ->
             Text("계정: ${destination.accountEmail}")
