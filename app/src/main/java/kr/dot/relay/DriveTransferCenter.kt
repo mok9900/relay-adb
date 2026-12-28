@@ -199,7 +199,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     require(row.bytes - target.length() < target.parentFile!!.usableSpace)
                     val ctx = currentCoroutineContext()
-                    p.download(row.id,target,row.bytes,row.sha,{ done,size -> progress=done; total=size },{ ctx.ensureActive() })
+                    p.download(row.id,target,row.bytes,row.sha,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
                     target.inputStream().use { PortableBackup.verify(it,password,Long.MAX_VALUE) }
                 }
                 downloadedVerified = true; hasDownload = true

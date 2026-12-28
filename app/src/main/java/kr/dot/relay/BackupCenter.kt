@@ -90,6 +90,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     private var staging: File? = null
     private var restoredEntries: List<PortableBackup.Entry> = emptyList()
     val canExportFiles: Boolean get() = staging != null && restoredEntries.any { it.path.startsWith("files/") }
+    private fun invalidateRestore():File? {
+        val old=staging;staging=null;restoredEntries=emptyList();restorePlan=null;restoreSummary="";stagingIncremental=false;incrementalReady=false;incrementalPoint=null
+        return old
+    }
 
     private fun work(label: String, operation: suspend () -> Unit) {
         if (active) return
@@ -98,7 +102,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         stage = label
         job = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { operation() }
-            catch (e: CancellationException) { stage = "취소"; status = "작업 중단. 미완성 백업은 복원할 수 없습니다."; throw e }
+            catch (e: CancellationException) { stage = "취소"; status = "작업 중단. 미완성 결과를 사용하지 마세요. 새 폴더의 검증된 파일 외에 남은 파일을 확인하세요."; throw e }
             catch (e: Exception) { stage = "실패"; status = "작업 실패: " + e.javaClass.simpleName + (e.message?.take(160)?.let { ": $it" } ?: "") }
             finally { active = false }
         }
@@ -214,11 +218,12 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun verifyRestore(uri: Uri, password: CharArray) {
-        if (active) { password.fill('\u0000'); return }
-        restoreSummary = ""
-        restorePlan = null
+        if (active || installPending) { password.fill('\u0000'); return }
+        val old=invalidateRestore()
         work("복호화·무결성 검증") {
+            try {
             val next = withContext(Dispatchers.IO) {
+                old?.deleteRecursively()
                 val root = File(getApplication<Application>().cacheDir, "relay-restore-${UUID.randomUUID()}")
                 check(root.mkdir())
                 try {
@@ -270,58 +275,77 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             stage = "복원 계획 대기"
             restoreSummary = "검증된 항목 ${restoredEntries.size}개, 사용자 파일 ${docs}개, APK ${apk}개. 호환 APK는 개별 승인 후 설치 요청 가능합니다. 앱 데이터·설정 자동 적용은 미지원입니다."
             status = "원본이나 대상 기기의 데이터를 변경하지 않았습니다."
+            } finally { password.fill('\u0000') }
         }
     }
 
     fun exportRestoredFiles(tree: Uri) = work("사용자 파일 복원") {
+        require(!installPending)
         val input = staging ?: throw IOException("검증된 백업이 없습니다.")
         val expected = restoredEntries.filter { it.path.startsWith("files/") }
-        val (ok, failed) = withContext(Dispatchers.IO) {
+        val (ok, failed, cleanupFailed) = withContext(Dispatchers.IO) {
+            val ctx=currentCoroutineContext()
+            ctx.ensureActive()
             require(tree.scheme == "content" && DocumentsContract.isTreeUri(tree))
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
             val dir = DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR,
                 "Relay-Restore-${UUID.randomUUID()}") ?: throw IOException("새 폴더 생성 실패")
             var verified = 0
             var failures = 0
+            var cleanup = 0
             for (entry in expected) {
+                ctx.ensureActive()
+                var created:Uri?=null
+                fun cleanIncomplete() {
+                    created?.let { doc -> if (!runCatching { DocumentsContract.deleteDocument(resolver,doc) }.getOrDefault(false)) cleanup++ }
+                }
                 try {
                     val source = File(input, entry.path)
                     val originalName = if (stagingIncremental) source.name else source.name.replaceFirst(Regex("^[0-9]+-"),"")
                     val name = BackupFileSelection.validate(originalName)
                     val out = DocumentsContract.createDocument(resolver, dir, java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
                         ?: throw IOException("파일 생성 실패")
-                    resolver.openOutputStream(out, "w")?.use { dest -> source.inputStream().use { it.copyTo(dest, 128 * 1024) } }
-                        ?: throw IOException("파일 저장 실패")
+                    created=out
+                    resolver.openOutputStream(out, "w")?.use { dest -> source.inputStream().use { from ->
+                        val buf=ByteArray(128 * 1024)
+                        while(true){ctx.ensureActive();val n=from.read(buf);if(n<0)break;dest.write(buf,0,n)}
+                    } } ?: throw IOException("파일 저장 실패")
                     val hash = MessageDigest.getInstance("SHA-256")
                     var length = 0L
                     resolver.openInputStream(out)?.use { stream ->
                         val buf = ByteArray(128 * 1024)
                         while (true) {
+                            ctx.ensureActive()
                             val n = stream.read(buf); if (n < 0) break
                             hash.update(buf, 0, n); length += n
                         }
                     } ?: throw IOException("복원 파일 읽기 실패")
                     val actual = hash.digest().joinToString("") { "%02x".format(it) }
                     check(actual.equals(entry.sha256, ignoreCase = true) && length == entry.length)
+                    created=null
                     verified++
-                } catch (_: Exception) { failures++ }
+                } catch (e:CancellationException) {
+                    cleanIncomplete()
+                    throw e
+                } catch (_: Exception) { failures++;cleanIncomplete() }
             }
-            verified to failures
+            Triple(verified, failures,cleanup)
         }
         stage = if (failed == 0) "파일 복원 완료" else "부분 복원"
-        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개. 기존 파일은 변경하지 않았습니다."
+        status = "체크섬 확인 $ok/${expected.size}개, 실패 ${failed}개 (미완성 파일 정리 실패 $cleanupFailed 건). 기존 파일은 변경하지 않았습니다."
     }
 
     var chain by mutableStateOf<List<Uri>>(emptyList()); private set
     var incrementalReady by mutableStateOf(false); private set
     private var incrementalPoint: IncrementalArchive.RestorePoint? = null
     fun addChainPart(uri:Uri) {
-        if(active || uri.scheme!="content" || uri in chain) return
-        chain=chain+uri; incrementalPoint=null; incrementalReady=false
+        if(active || installPending || uri.scheme!="content" || uri in chain) return
+        val old=invalidateRestore();viewModelScope.launch(Dispatchers.IO){old?.deleteRecursively()}
+        chain=chain+uri
     }
     fun resetChain() {
-        if(active) return
-        if(stagingIncremental) { staging?.deleteRecursively(); staging=null; restoredEntries=emptyList(); restoreSummary=""; stagingIncremental=false }
+        if(active || installPending) return
+        if(stagingIncremental) { val old=invalidateRestore();viewModelScope.launch(Dispatchers.IO){old?.deleteRecursively()} }
         chain=emptyList(); incrementalReady=false; incrementalPoint=null
         status="증분 백업 목록 초기화. 원본 백업 파일은 변경하지 않았습니다."
     }
@@ -354,25 +378,29 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         stage="증분 복원 준비"
     }
     fun verifyChain(password:CharArray) {
-        if(active) {password.fill('\u0000'); return}
+        if(active || installPending) {password.fill('\u0000'); return}
         val parts=chain.toList()
-        incrementalReady=false;incrementalPoint=null
+        val old=invalidateRestore()
         work("증분 연쇄 검증") {
-            try { require(parts.isNotEmpty()); val result=withContext(Dispatchers.IO){chainRestore(parts,password)}
+            try { val result=withContext(Dispatchers.IO){old?.deleteRecursively();require(parts.isNotEmpty());chainRestore(parts,password)}
                 acceptChain(result);status="전체 증분 연쇄 검증 완료. 새 폴더에 복원하거나 다음 증분을 만들 수 있습니다."
             } finally {password.fill('\u0000')}
         }
     }
     fun createIncremental(uri:Uri,password:CharArray,complete:Boolean) {
-        if(active){password.fill('\u0000');return}
+        if(active || installPending){password.fill('\u0000');return}
         val sourceFiles=files.toList()
         val parts=chain.toList()
         val base=incrementalPoint
+        val wasReady=incrementalReady
+        val old=invalidateRestore()
         work("선택 파일 증분 백업") {
             try {
-                require(complete && excludedFiles==0 && (parts.isEmpty() || (incrementalReady && base!=null)))
+                withContext(Dispatchers.IO){old?.deleteRecursively()}
+                require(complete && excludedFiles==0 && (parts.isEmpty() || (wasReady && base!=null)))
                 require(sourceFiles.map{it.name}.distinct().size==sourceFiles.size) {"동일 파일 이름은 구분할 수 없습니다."}
                 val result=withContext(Dispatchers.IO) {
+                    old?.deleteRecursively()
                     val sources=sourceFiles.map{f ->
                         IncrementalArchive.ApprovedSource(PortableBackup.Source("files/"+f.name,f.bytes) {
                             resolver.openInputStream(f.uri)?:throw IOException("원본 열기 실패")
@@ -396,8 +424,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
 
     fun discard() {
         if (active || installPending) return
-        staging?.deleteRecursively()
-        staging = null; restoredEntries = emptyList(); restoreSummary = ""; restorePlan = null; stagingIncremental=false; incrementalReady=false; incrementalPoint=null
+        val old=invalidateRestore();viewModelScope.launch(Dispatchers.IO){old?.deleteRecursively()}
     }
     override fun onCleared() { staging?.deleteRecursively(); super.onCleared() }
 }
@@ -429,7 +456,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         Text("앱 내부 비공개 데이터, 계정·비밀번호·인증 키는 제외됩니다. 자동 백업은 꺼져 있습니다.")
         RelayTag(model.stage, model.backupVerified)
         Text(model.status, style = MaterialTheme.typography.bodySmall)
-        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장") TextButton(model::cancel) { Text("작업 중단") } }
+        if (model.active) { if(model.plannedBytes>0) LinearProgressIndicator(progress={ (model.writtenBytes.toDouble()/model.plannedBytes).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth()); if(model.stage=="암호화·저장" || model.stage=="사용자 파일 복원") TextButton(model::cancel) { Text("작업 중단") } }
         HorizontalDivider()
         Text("1. 백업 유형 및 수집 대상", style = MaterialTheme.typography.titleMedium)
         BackupMode.entries.forEach { type -> Row { RadioButton(model.mode==type,{model.chooseMode(type)},enabled=!model.active); Text(type.title,Modifier.padding(top=12.dp)) } }
@@ -462,7 +489,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             dismissButton = { TextButton({ confirm = false }) { Text("취소") } })
         HorizontalDivider()
         Text("3. 복원", style = MaterialTheme.typography.titleMedium)
-        OutlinedButton({ open.launch(arrayOf("*/*")) }, enabled = !model.active && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("백업 열기 및 전체 검증") }
+        OutlinedButton({ open.launch(arrayOf("*/*")) }, enabled = !model.active && !model.installPending && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("백업 열기 및 전체 검증") }
         if (model.restoreSummary.isNotBlank()) Text(model.restoreSummary)
         if (model.installMessage.isNotBlank()) Text(model.installMessage)
         if (model.installPending) OutlinedButton(model::cancelInstall, enabled = !model.active) { Text("설치 세션 취소") }
