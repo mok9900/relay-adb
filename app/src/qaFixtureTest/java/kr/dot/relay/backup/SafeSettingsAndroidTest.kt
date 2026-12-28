@@ -24,19 +24,34 @@ class SafeSettingsAndroidTest {
         return false
     }
     private fun showGrantScreen(){
-        ctx.startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,Uri.parse("package:"+ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        // Launch the official Settings UI on the disposable emulator; permissions are still granted
+        // only by the explicit system switch, never by appops or an adb permission grant.
+        val reply=shell("am start -W -a "+Settings.ACTION_MANAGE_WRITE_SETTINGS+" -d package:"+ctx.packageName)
+        check(reply.contains("Status: ok") || reply.contains("Activity: com.android.settings")){"Settings screen launch did not succeed: "+reply.take(500)}
     }
+    private fun nodes():List<AccessibilityNodeInfo>{
+        val root=ui.rootInActiveWindow ?: return emptyList()
+        val queue=java.util.ArrayDeque<AccessibilityNodeInfo>();queue.add(root)
+        val out=mutableListOf<AccessibilityNodeInfo>()
+        while(queue.isNotEmpty()){val n=queue.removeFirst();out.add(n);for(i in 0 until n.childCount)n.getChild(i)?.let(queue::addLast)}
+        return out
+    }
+    private fun observedUi()=nodes().take(100).joinToString(" | "){n->"["+n.packageName+" "+n.className+" "+n.viewIdResourceName+" "+n.text+" "+n.contentDescription+" click="+n.isClickable+" checked="+n.isChecked+"]"}
     private fun toggleSystemSwitch():Boolean=waitFor{
-        val root=ui.rootInActiveWindow ?: return@waitFor false
-        val nodes=java.util.ArrayDeque<AccessibilityNodeInfo>();nodes.add(root)
-        while(nodes.isNotEmpty()){
-            val n=nodes.removeFirst()
-            if(n.packageName?.toString()=="com.android.settings" && n.className?.toString()=="android.widget.Switch" && n.isEnabled){
-                if(n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK))return@waitFor true
-                val parent=n.parent
-                if(parent!=null&&parent.isClickable&&parent.performAction(AccessibilityNodeInfo.ACTION_CLICK))return@waitFor true
+        val all=nodes().filter{it.packageName?.toString()=="com.android.settings"}
+        if(all.none{it.text?.toString()?.contains("Relay ADB",ignoreCase=true)==true})return@waitFor false
+        val candidates=all.filter{n->
+            n.isEnabled && (n.className?.toString() in setOf("android.widget.Switch","android.widget.CheckBox") ||
+                n.viewIdResourceName?.substringAfterLast('/') in setOf("switch_widget","switchWidget","switch_bar") ||
+                n.text?.toString()?.let{it.equals("Allow modifying system settings",true)||it.equals("Allow modify system settings",true)}==true)
+        }
+        for(candidate in candidates){
+            var n:AccessibilityNodeInfo?=candidate
+            repeat(5){
+                val cur=n ?: return@repeat
+                if(cur.isEnabled && cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK))return@waitFor true
+                n=cur.parent
             }
-            for(i in 0 until n.childCount)n.getChild(i)?.let(nodes::addLast)
         }
         false
     }
@@ -52,7 +67,8 @@ class SafeSettingsAndroidTest {
         assertEquals(SettingRestoreStatus.APPROVAL_REQUIRED,SafeSettingRestorer.apply(backend,initial,true).state)
         assertEquals(old,key.normalize(backend.read(key)))
         showGrantScreen()
-        assertTrue("Android special permission switch not found",toggleSystemSwitch())
+        val clicked=toggleSystemSwitch()
+        assertTrue("Android special permission switch not found: "+observedUi(),clicked)
         assertTrue("Android did not grant write-settings permission",waitFor{backend.permitted()})
         try{
             assertEquals(SettingRestoreStatus.APPROVAL_REQUIRED,SafeSettingRestorer.apply(backend,initial,false).state)
@@ -67,7 +83,7 @@ class SafeSettingsAndroidTest {
             val current=key.normalize(backend.read(key))
             if(current==desired&&backend.permitted())SafeSettingRestorer.apply(backend,SafeSettingPlan(key,old,desired),true)
             showGrantScreen()
-            if(backend.permitted())assertTrue("System revoke switch not found",toggleSystemSwitch())
+            if(backend.permitted()){val revoked=toggleSystemSwitch();assertTrue("System revoke switch not found: "+observedUi(),revoked)}
             assertTrue("Special access was not revoked",waitFor{!backend.permitted()})
         }
     }

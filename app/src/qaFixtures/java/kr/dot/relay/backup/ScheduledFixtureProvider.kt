@@ -89,6 +89,21 @@ class ScheduledFixtureProvider: DocumentsProvider() {
             SOURCE->documentId=="source/$FIXTURE"
             DESTINATION->documentId.startsWith("destination/")
             else->false}
+    // DocumentsUI calls this API to resolve EXTRA_INITIAL_URI into a folder stack.
+    override fun findDocumentPath(parentDocumentId:String?,childDocumentId:String):DocumentsContract.Path {
+        val full=when(childDocumentId){
+            ROOT->listOf(ROOT)
+            SOURCE->listOf(ROOT,SOURCE)
+            DESTINATION->listOf(ROOT,DESTINATION)
+            "source/$FIXTURE"->listOf(ROOT,SOURCE,childDocumentId)
+            else->{if(!file(childDocumentId).isFile)throw FileNotFoundException("Unknown QA output")
+                listOf(ROOT,DESTINATION,childDocumentId)}
+        }
+        if(parentDocumentId==null)return DocumentsContract.Path(ROOT,full)
+        val start=full.indexOf(parentDocumentId)
+        if(start<0)throw FileNotFoundException("Not a QA descendant")
+        return DocumentsContract.Path(null,full.subList(start,full.size))
+    }
     override fun openDocument(documentId:String,mode:String,signal:CancellationSignal?):ParcelFileDescriptor {
         if(documentId=="source/$FIXTURE") {
             if(mode!="r") throw FileNotFoundException("Synthetic fixture read-only")
@@ -124,6 +139,7 @@ class ScheduledFixturePicker:Activity() {
     companion object {
         @Volatile var result:Pick?=null
         @Volatile var finished=false
+        @Volatile var error:String?=null
     }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,7 +159,21 @@ class ScheduledFixturePicker:Activity() {
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data)
         if(requestCode==101){
-            if(resultCode==RESULT_OK && data?.data!=null)result=Pick(requireNotNull(data.data),data.flags)
+            try{
+                if(resultCode==RESULT_OK && data?.data!=null){
+                    val uri=requireNotNull(data.data)
+                    val tree=intent.getBooleanExtra("tree",false)
+                    require(uri.authority==packageName+".qa.documents")
+                    require(if(tree)DocumentsContract.getTreeDocumentId(uri)==ScheduledFixtureProvider.DESTINATION
+                        else DocumentsContract.getDocumentId(uri)=="source/"+ScheduledFixtureProvider.FIXTURE)
+                    val requested=Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        (if(tree)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+                    require((data.flags and requested)==requested)
+                    // Persist the actual picker-granted URI while this receiving Activity is alive.
+                    contentResolver.takePersistableUriPermission(uri,requested)
+                    result=Pick(uri,data.flags)
+                }
+            }catch(e:Exception){error=e.javaClass.simpleName+": "+e.message}
             finished=true
             finish()
         }

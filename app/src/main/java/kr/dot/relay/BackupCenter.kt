@@ -134,6 +134,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         if (!active) selectedApps = if (checked) selectedApps + id else selectedApps - id
     }
     fun chooseFiles(uris: List<Uri>) = work("파일 검사") {
+        files=emptyList();excludedFiles=0
         val (chosen, skipped) = withContext(Dispatchers.IO) {
             var excluded = 0
             val list = uris.distinct().mapNotNull { uri ->
@@ -159,6 +160,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         backupVerified = false
         val chosenMode=mode
         val cut = if(chosenMode==BackupMode.APPLICATION) emptyList() else files.toList()
+        val selectionExclusions = if(chosenMode==BackupMode.APPLICATION) 0 else excludedFiles
         val packages = if(chosenMode==BackupMode.QUICK) emptySet() else selectedApps.toSet()
         val scanned = inventory
         val tree = if(chosenMode==BackupMode.APPLICATION)null else treeScan
@@ -178,6 +180,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         put("scope", "explicitly-selected-local-user")
                         put("appPrivateData", "excluded")
                         put("credentials", "excluded")
+                        put("explicitFileSelection", JSONObject().put("requested", cut.size+selectionExclusions).put("included",cut.size).put("excluded",selectionExclusions))
                         put("files", JSONArray(cut.mapIndexed { index, f -> JSONObject().put("path", "files/$index-${f.name}").put("length", f.bytes).put("mime", f.mime) }))
                     }
                     fun json(path: String, value: String): PortableBackup.Source {
@@ -198,7 +201,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             resolver.openInputStream(f.uri) ?: throw IOException("선택 파일 열기 실패")
                         }
                     }
-                    export.sources.forEach { f ->
+                    (export.sources+export.icons).forEach { f ->
                         sources += PortableBackup.Source(f.path, f.length) { f.open() }
                     }
                     val total = sources.fold(0L) { n, f -> Math.addExact(n, f.length) }
@@ -225,8 +228,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                         }, password, total)
                     } ?: throw IOException("저장 후 다시 읽기 실패")
                     check(saved == checked) { "저장 후 무결성 불일치" }
-                    journal.update(id,if(export.apps.size==packages.size && tree?.skips?.isEmpty()!=false) BackupJobState.COMPLETED else BackupJobState.PARTIALLY_COMPLETED,total)
-                    "${checked.size}개 항목 · $total 바이트 검증, APK 및 제외 정보 ${export.exclusions.size}건" to (export.apps.size!=packages.size || tree?.skips?.isNotEmpty()==true)
+                    val partial = export.apps.size!=packages.size || export.icons.size!=export.apps.size || tree?.skips?.isNotEmpty()==true || selectionExclusions>0
+                    journal.update(id,if(partial) BackupJobState.PARTIALLY_COMPLETED else BackupJobState.COMPLETED,total)
+                    "${checked.size}개 항목 · $total 바이트 검증, 파일 ${cut.size}/${cut.size+selectionExclusions} · 앱 APK ${export.apps.size}/${packages.size} · 아이콘 ${export.icons.size}/${export.apps.size} · 폴더 제외 ${tree?.skips?.size?:0}건" to partial
                     } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
                 }
                 backupVerified = true
@@ -278,7 +282,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             reported.isNotEmpty() && reported == certs && paths == apkRecords.map { it.path }.toSet() &&
                             apkRecords.size == a.getInt("apkCount") && a.optBoolean("apkComplete") && !a.isNull("nativeAbis")
                         RestoreApp(name, a.getLong("versionCode"), a.getInt("minSdk"), strings(a.optJSONArray("nativeAbis")),
-                            certs, apkRecords.sumOf { it.length }, a.optBoolean("system") || name == getApplication<Application>().packageName, complete)
+                            certs, apkRecords.sumOf { it.length }, a.optBoolean("system") || name == getApplication<Application>().packageName || name == "kr.dot.relay", complete)
                     }
                     val installed = engine.scan().apps.associate { it.packageName to InstalledRestoreApp(it.versionCode, it.signerSha256) }
                     val plan = RestorePlanner.plan(apps, RestoreTarget(android.os.Build.VERSION.SDK_INT,

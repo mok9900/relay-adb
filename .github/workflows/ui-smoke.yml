@@ -152,16 +152,33 @@ jobs:
           adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.SafeSettingsAndroidTest -e relaySettingsFixture 1 kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/settings-restore-device.txt
           grep -Fq 'OK (1 test)' ui-evidence/settings-restore-device.txt
           ! grep -Fq 'AssumptionViolatedException' ui-evidence/settings-restore-device.txt
+      - name: Verify encrypted download checkpoint across two separate app processes
+        if: ${{ !cancelled() && steps.runner.conclusion == 'success' }}
+        run: |
+          test "$(adb -s emulator-5562 shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.DriveDownloadVaultRestartTest -e relayDownloadRestart write kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/download-vault-process-one.txt
+          grep -Fq 'OK (1 test)' ui-evidence/download-vault-process-one.txt
+          ! grep -Fq 'AssumptionViolatedException' ui-evidence/download-vault-process-one.txt
+          adb -s emulator-5562 shell am force-stop kr.dot.relay
+          adb -s emulator-5562 shell am instrument -w -e class kr.dot.relay.backup.DriveDownloadVaultRestartTest -e relayDownloadRestart read kr.dot.relay.test/androidx.test.runner.AndroidJUnitRunner | tee ui-evidence/download-vault-process-two.txt
+          grep -Fq 'OK (1 test)' ui-evidence/download-vault-process-two.txt
+          ! grep -Fq 'AssumptionViolatedException' ui-evidence/download-vault-process-two.txt
       - name: Verify actual Android APK installation (isolated synthetic fixture)
         if: ${{ !cancelled() && steps.fixture.conclusion == 'success' }}
         run: bash qa/backup-install-smoke.sh
       - name: Exercise native snapshot console (disposable emulator)
         if: always()
         run: |
+          if test "$(adb -s emulator-5562 shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r')" != 1; then echo "Disposable emulator unavailable" > ui-evidence/snapshot-status.txt; exit 0; fi
           adb -s emulator-5562 emu avd snapshot list > ui-evidence/snapshot-console-raw.txt 2>&1 || true
-          python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only > ui-evidence/snapshot-list.json || echo "AVD listing not verified" > ui-evidence/snapshot-status.txt
+          sed -E 's/[A-Za-z0-9_+\/=\-]{24,}/[redacted]/g' ui-evidence/snapshot-console-raw.txt | head -30
+          route=()
+          if ! python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only > ui-evidence/snapshot-list.json; then
+            route=(--local-console)
+            python3 companion/relay_snapshot.py snapshot-list --serial emulator-5562 --confirm-read-only "${route[@]}" > ui-evidence/snapshot-list.json || echo "AVD listing not verified (both official routes)" > ui-evidence/snapshot-status.txt
+          fi
           if test ! -f ui-evidence/snapshot-status.txt; then
-            python3 companion/relay_snapshot.py snapshot-save --serial emulator-5562 --label after-fixture --confirm-local-snapshot > ui-evidence/snapshot-save.json || echo "Snapshot save not verified" > ui-evidence/snapshot-status.txt
+            python3 companion/relay_snapshot.py snapshot-save --serial emulator-5562 --label after-fixture --confirm-local-snapshot "${route[@]}" > ui-evidence/snapshot-save.json || echo "Snapshot save not verified; no retry after uncertain write" > ui-evidence/snapshot-status.txt
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

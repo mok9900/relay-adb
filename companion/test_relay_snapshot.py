@@ -1,6 +1,7 @@
 import unittest
+import io
 from types import SimpleNamespace
-from relay_snapshot import SnapshotManager, parse_snapshot_list
+from relay_snapshot import SnapshotManager, parse_snapshot_list, read_console_response, local_console
 
 def table(names):
     return "List of snapshots present on all disks:\nID TAG VM SIZE DATE VM CLOCK\n" + "".join(
@@ -62,6 +63,20 @@ class SnapshotTests(unittest.TestCase):
         fake=Fake(missing=True)
         with self.assertRaises(RuntimeError):self.mgr(fake).save("test",confirmed=True)
         self.assertEqual(sum("save" in call for call in fake.commands),1)
+    def test_explicit_local_console_uses_same_serial(self):
+        fake=Fake();calls=[]
+        def fixture(serial,command,timeout):
+            calls.append((serial,command));return "No snapshots available.\nOK"
+        manager=SnapshotManager("emulator-5554",fake,use_local_console=True,local=fixture)
+        self.assertEqual(manager.names(),[])
+        self.assertEqual(calls,[("emulator-5554","avd snapshot list")])
+        self.assertFalse(any("emu" in cmd for cmd in fake.commands))
+    def test_console_read_bounds_and_command_guard(self):
+        self.assertEqual(read_console_response(io.BytesIO(b"Android Console: fixture\nOK\n")),"Android Console: fixture\nOK")
+        with self.assertRaises(RuntimeError):read_console_response(io.BytesIO(b"partial\n"))
+        with self.assertRaises(RuntimeError):read_console_response(io.BytesIO(b"x"*8193+b"\n"))
+        with self.assertRaises(ValueError):local_console("emulator-5554","avd snapshot delete test")
+        with self.assertRaises(ValueError):local_console("emulator-9999","avd snapshot list")
     def test_parser_fail_closed(self):
         for bad in ("KO: failure","OK","unexpected output\nOK", "ID TAG VM SIZE DATE VM CLOCK\nmalformed\nOK"):
             with self.assertRaises(RuntimeError):parse_snapshot_list(bad)

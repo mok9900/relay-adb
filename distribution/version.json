@@ -1,9 +1,9 @@
 {
   "applicationId": "kr.dot.relay",
-  "versionName": "0.2.8",
-  "versionCode": 10,
+  "versionName": "0.2.9",
+  "versionCode": 11,
   "releaseChannel": "stable",
-  "releaseSequence": 10,
+  "releaseSequence": 11,
   "adbEngine": "libadb-3.1.1-relay.2",
   "hotfixEngine": 2,
   "configSchema": 2,
@@ -26,7 +26,10 @@
     "saf-restore-integrity",
     "host-adb-shared-file-restore",
     "approved-current-user-settings",
-    "account-bound-persisted-download"
+    "account-bound-persisted-download",
+    "selected-app-icon-export",
+    "truthful-exclusions",
+    "canonical-app-restore-protection"
   ],
   "defaultsSha256": "c93a3eaa7fed1f6f9d92de9c0cbe2f9a24482cd53d793a9cfdec590664d457fd"
 }

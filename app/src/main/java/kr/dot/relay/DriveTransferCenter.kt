@@ -203,6 +203,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     fun download(row: DriveBackupRow,password:CharArray) {
         if (active || !vaultReady || downloadBlocked) { password.fill('\u0000'); return }
         work("Drive 다운로드 및 무결성 확인") {
+            downloadedVerified=false;hasDownload=false;downloadRow=null
             try {
                 val p = provider ?: throw DriveAuthorizationRequired()
                 val d = destination ?: throw DriveAuthorizationRequired()

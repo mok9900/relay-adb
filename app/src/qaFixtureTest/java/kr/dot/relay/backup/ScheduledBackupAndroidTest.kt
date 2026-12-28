@@ -24,57 +24,70 @@ class ScheduledBackupAndroidTest {
         do{if(condition())return true;Thread.sleep(200)}while(SystemClock.elapsedRealtime()<until)
         return false
     }
-    private fun pickerNode(label:String):AccessibilityNodeInfo? {
-        val root=automation.rootInActiveWindow ?: return null
+    private fun pickerNodes():List<AccessibilityNodeInfo> {
+        val root=automation.rootInActiveWindow ?: return emptyList()
         val work=java.util.ArrayDeque<AccessibilityNodeInfo>();work.add(root)
+        val result=mutableListOf<AccessibilityNodeInfo>()
         while(work.isNotEmpty()){
             val info=work.removeFirst()
             val pkg=info.packageName?.toString().orEmpty()
-            if((pkg=="com.android.documentsui"||pkg=="com.google.android.documentsui") &&
-                (info.text?.toString()?.equals(label,true)==true||info.contentDescription?.toString()?.equals(label,true)==true))
-                return info
+            if((pkg=="com.android.documentsui"||pkg=="com.google.android.documentsui") && info.isVisibleToUser)
+                result.add(info)
             for(i in 0 until info.childCount)info.getChild(i)?.let(work::addLast)
         }
-        return null
+        return result
     }
-    private fun click(label:String,timeout:Long=10_000):Boolean = waitFor(timeout){
-        var node=pickerNode(label)
-        while(node!=null){
-            val current=node
-            if(current.isClickable && current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK))return@waitFor true
-            node=current.parent
+    private fun matching(label:String)=pickerNodes().filter{it.text?.toString()?.equals(label,true)==true||it.contentDescription?.toString()?.equals(label,true)==true}
+    private fun pickerNode(label:String)=matching(label).firstOrNull()
+    private fun pickerEvidence():String = "active="+automation.rootInActiveWindow?.packageName+"; "+
+        pickerNodes().joinToString(" | "){ n->
+            listOf(n.className,n.viewIdResourceName,n.text,n.contentDescription,"clickable="+n.isClickable).joinToString("/")
+        }.take(5000)
+    private fun clickNow(label:String):Boolean{
+        for(candidate in matching(label)){
+            var node:AccessibilityNodeInfo?=candidate
+            while(node!=null){
+                val current=node
+                if(current.isClickable && current.isEnabled && current.performAction(AccessibilityNodeInfo.ACTION_CLICK))return true
+                node=current.parent
+            }
         }
-        false
+        return false
     }
+    private fun click(label:String,timeout:Long=10_000):Boolean = waitFor(timeout){clickNow(label)}
 
     private fun pick(tree:Boolean):ScheduledFixturePicker.Pick {
-        ScheduledFixturePicker.result=null;ScheduledFixturePicker.finished=false
+        ScheduledFixturePicker.result=null;ScheduledFixturePicker.finished=false;ScheduledFixturePicker.error=null
         instrumentation.runOnMainSync {
             ctx.startActivity(Intent(ctx,ScheduledFixturePicker::class.java).putExtra("tree",tree).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
-        val label=if(tree)"QA Destination" else ScheduledFixtureProvider.FIXTURE
-        if(!waitFor{pickerNode(label)!=null}){
-            // EXTRA_INITIAL_URI is not guaranteed. Navigate only verified synthetic provider labels.
+        fun atDestination()=pickerNode("QA Destination")!=null && pickerNode("QA Source")==null && pickerNode("Use this folder")!=null
+        fun ready()=if(tree) atDestination() else pickerNode(ScheduledFixtureProvider.FIXTURE)!=null
+        fun folderVisible()=pickerNode(if(tree)"QA Destination" else "QA Source")!=null
+        if(!waitFor{ready()||folderVisible()}){
+            // Initial URI may fall back to roots; open only the explicitly named synthetic provider.
             if(pickerNode(ScheduledFixtureProvider.TITLE)==null){
-                assertTrue("DocumentsUI roots menu not found",click("Show roots",3_000)||click("Open navigation drawer",3_000))
+                check(click("Show roots",3_000)||click("Open navigation drawer",3_000)){"DocumentsUI roots menu missing: "+pickerEvidence()}
             }
-            assertTrue("Synthetic provider not found",click(ScheduledFixtureProvider.TITLE))
+            check(click(ScheduledFixtureProvider.TITLE)){"Synthetic provider missing: "+pickerEvidence()}
         }
+        // DocumentsUI updates the file list asynchronously. Wait for either the final fixture
+        // or the directory row; do not insist on a directory click if it already opened it.
+        check(waitFor{ready()||folderVisible()}){"Synthetic provider content missing: "+pickerEvidence()}
+        // A folder title can appear before its listing; give the direct initial URI time
+        // to settle. Then accept a folder click OR arrival at the intended target.
+        if(!waitFor(3_000){ready()}){
+            check(waitFor{ready()||clickNow(if(tree)"QA Destination" else "QA Source")}){"Synthetic folder missing: "+pickerEvidence()}
+        }
+        check(waitFor{ready()}){"Exact synthetic target not visible: "+pickerEvidence()}
         if(tree){
-            if(pickerNode("Use this folder")==null||pickerNode("QA Destination")==null){
-                assertTrue("Synthetic output folder missing",click("QA Destination"))
-            } else if(pickerNode("QA Source")!=null) {
-                assertTrue("Select exact synthetic folder",click("QA Destination"))
-            }
-            assertTrue("Expected synthetic destination not selected",waitFor{pickerNode("QA Destination")!=null})
-            assertTrue("Tree-selection control not visible",click("Use this folder"))
-            assertTrue("System tree grant dialog not visible",click("Allow"))
-        }else{
-            if(pickerNode(ScheduledFixtureProvider.FIXTURE)==null)assertTrue("Synthetic source folder missing",click("QA Source"))
-            assertTrue("Synthetic file not found",click(ScheduledFixtureProvider.FIXTURE))
+            check(click("Use this folder")){"Tree selection missing: "+pickerEvidence()}
+            check(click("Allow")){"System tree grant dialog missing: "+pickerEvidence()}
+        } else {
+            check(click(ScheduledFixtureProvider.FIXTURE)){"Synthetic file not found: "+pickerEvidence()}
         }
-        assertTrue("Picker did not return",waitFor{ScheduledFixturePicker.finished})
-        return requireNotNull(ScheduledFixturePicker.result){"Picker returned no granted document"}
+        check(waitFor{ScheduledFixturePicker.finished}){"Picker did not return: "+pickerEvidence()}
+        return requireNotNull(ScheduledFixturePicker.result){"Picker returned no URI grant: "+ScheduledFixturePicker.error}
     }
 
     @Test fun realPickerJobAndReadBack() {
@@ -95,14 +108,14 @@ class ScheduledBackupAndroidTest {
             assertEquals(authority,sourceUri.authority)
             assertEquals("source/"+ScheduledFixtureProvider.FIXTURE,DocumentsContract.getDocumentId(sourceUri))
             assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION,sourceResult.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            resolver.takePersistableUriPermission(sourceUri,Intent.FLAG_GRANT_READ_URI_PERMISSION);source=sourceUri
+            assertTrue(resolver.persistedUriPermissions.any{it.uri==sourceUri&&it.isReadPermission});source=sourceUri
             val treeResult=pick(true)
             val treeUri=treeResult.uri
             assertEquals(authority,treeUri.authority)
             assertEquals(ScheduledFixtureProvider.DESTINATION,DocumentsContract.getTreeDocumentId(treeUri))
             val grant=Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             assertEquals(grant,treeResult.flags and grant)
-            resolver.takePersistableUriPermission(treeUri,grant);tree=treeUri
+            assertTrue(resolver.persistedUriPermissions.any{it.uri==treeUri&&it.isReadPermission&&it.isWritePermission});tree=treeUri
             val children=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,DocumentsContract.getTreeDocumentId(treeUri))
             fun outputs():List<String> = resolver.query(children,arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)?.use{c->
                 buildList{while(c.moveToNext())add(c.getString(0))}
