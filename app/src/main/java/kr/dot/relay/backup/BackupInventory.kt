@@ -43,7 +43,7 @@ object DeviceEnvironmentScanner {
         }
         capture("ramBytes") {
             ActivityManager.MemoryInfo().apply {
-                context.getSystemService(ActivityManager::class.java).getMemoryInfo(this)
+                requireNotNull(context.getSystemService(ActivityManager::class.java)).getMemoryInfo(this)
             }.totalMem
         }
         capture("internalStorage") {
@@ -59,7 +59,7 @@ object DeviceEnvironmentScanner {
                 .put("metricScope", "app resource metrics")
         }
         capture("locales") { context.resources.configuration.locales.toLanguageTags() }
-        capture("managedProfile") { context.getSystemService(UserManager::class.java).isManagedProfile }
+        capture("managedProfile") { context.getSystemService(UserManager::class.java)?.isManagedProfile }
         capture("launcherResolver") {
             context.packageManager.resolveActivity(
                 Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY
@@ -92,7 +92,7 @@ internal object ApkExportPolicy {
         return "apps/$name/" + if (index == 0) "base.apk" else "split-$index.apk"
     }
     fun allowedCanonicalPath(path: String) = path.endsWith(".apk") &&
-        path.split('/').none { it == "." || it == ".." } && publicRoots.any(path::startsWith)
+        path.split('/').none { it == "." || it == ".." } && publicRoots.any { path.startsWith(it) }
     fun signerDigest(cert: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(cert).joinToString("") { "%02x".format(it.toInt() and 255) }
 }
