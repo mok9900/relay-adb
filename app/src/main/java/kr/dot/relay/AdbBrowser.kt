@@ -67,6 +67,7 @@ import kr.dot.relay.backup.*
     }
     Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
         Checkbox(hidden,{hidden=it});Text("숨김 표시")
+        TextButton({model.markVisible(visible)},enabled=enabled && visible.isNotEmpty()){ Text("표시 항목 선택") }
         TextButton({ model.mark(dir,true) },enabled=enabled && vol.exportReason(dir)==null) { Text("이 폴더 전체") }
         TextButton({ model.mark(home,true) },enabled=enabled) { Text("내부 저장소 전체") }
         TextButton({ model.mark("",false) },enabled=enabled && rules.isNotEmpty()) { Text("선택 해제") }
@@ -114,13 +115,15 @@ import kr.dot.relay.backup.*
             }
         }
     }
+    if(model.active)LinearProgressIndicator(Modifier.fillMaxWidth())
     Text("목록 ${visible.size} / ${rows.size}개 · 폴더를 눌러 열고 체크하거나 길게 눌러 선택하세요. 전체 선택은 검색과 무관하게 하위 항목을 포함합니다.",style=MaterialTheme.typography.bodySmall)
     if(rules.containsKey("")) Text("최상위 / 에서 읽기 가능한 지원 파일을 찾습니다. 앱 비공개 영역, 인증 자료, 가상 파일, 링크는 제외합니다. 오래 걸릴 수 있습니다.")
     TextButton({review=!review}) {Text("포함 ${rules.values.count { it }}개 · 제외 ${rules.values.count { !it }}개   "+if(review)"접기" else "선택 보기")}
-    if(review) rules.forEach { (path,include)->
+    if(review) LazyColumn(Modifier.height(220.dp)) { items(rules.entries.toList()) { (path,include)->
         Row(verticalAlignment=Alignment.CenterVertically) {
             Text((if(include)"포함   " else "제외   ")+"/$path",Modifier.weight(1f))
             TextButton({model.mark(path,!include)},enabled=enabled){Text(if(include)"빼기" else "포함")}
         }
+    }
     }
 }

@@ -19,6 +19,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 
+private class DriveFull: IOException()
 private class WifiTransferRequired : IOException("Wi-Fi 전용 전송 설정")
 internal data class DriveBackupRow(val id: String, val name: String, val bytes: Long, val sha: String)
 internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
@@ -102,6 +103,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         job = viewModelScope.launch {
             try { operation() }
             catch (e: CancellationException) { status = "중단됨. 같은 세션에서 다시 시작할 수 있습니다."; throw e }
+            catch (e: DriveFull) { status="Drive 여유 공간이 부족합니다. 저장 공간을 확보한 뒤 다시 시도하세요." }
             catch (e: WifiTransferRequired) { status = "Wi-Fi 전용 설정에 따라 전송 중단. Wi-Fi 연결 후 재개하세요." }
             catch (e: DriveHttpFailure) { status = driveFailureHint(e) }
             catch (e: DriveAuthorizationRequired) { status = "Google 승인 갱신 필요. 같은 계정과 폴더로 다시 연결하세요." }
@@ -205,6 +207,12 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         val id = folderId
         val existing = session
         require(existing==null || existing.folderId==id) { "이전 승인 폴더를 다시 선택하세요." }
+        if(existing==null) withContext(Dispatchers.IO) {
+            val q=p.quota().optJSONObject("storageQuota")
+            val limit=q?.optString("limit")?.toLongOrNull()
+            val used=q?.optString("usage")?.toLongOrNull()
+            if(limit!=null && used!=null && limit-used<a.bytes) throw DriveFull()
+        }
         val uploadSession = withContext(Dispatchers.IO) { val s=existing ?: p.beginUpload(id,a,UUID.randomUUID().toString());vault.save(s,a.file);s }
         session = uploadSession;vaultPending=true;savedPending=PendingDriveUpload(uploadSession,a.file)
         val result = withContext(Dispatchers.IO) {

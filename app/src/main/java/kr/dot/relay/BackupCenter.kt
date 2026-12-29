@@ -71,6 +71,22 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var page by mutableStateOf(0)
     var settingsIncluded by mutableStateOf(false)
     var output by mutableStateOf(0)
+    var pendingShare by mutableStateOf(false)
+    var attemptedPath by mutableStateOf<String?>(null); private set
+    fun markVisible(items:List<AdbNode>){
+        if(active)return
+        val vol=volume ?: return
+        val paths=items.mapNotNull { item ->
+            val relative=AdbSelection.child(directory,item.name)
+            relative.takeIf{item.exclusion==null && runCatching { vol.exportReason(it)==null }.getOrDefault(false)}
+        }.toSet()
+        val kept=rules.filterKeys { key->
+            val first=key.removePrefix(if(directory.isEmpty()) "" else "$directory/").substringBefore('/')
+            !AdbSelection.below(key,directory) || AdbSelection.child(directory,first) !in paths
+        }
+        rules=if(AdbSelection.selected(directory,kept)) kept else kept+paths.associateWith{true}
+        treeScan=null
+    }
     var lastVault by mutableStateOf<File?>(null); private set
     val vaultDir = File(app.filesDir,"verified-backups").apply{mkdirs()}
     var vaultFiles by mutableStateOf<List<File>>(emptyList()); private set
@@ -83,7 +99,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         if(active) return
         adb = null; volume=null; volumes=emptyList(); directory=""; listing=emptyList(); rules=emptyMap()
         treeScan=null; files=emptyList(); excludedFiles=0; selectedApps=emptySet(); inventory=null
-        output=0; settingsIncluded=false; mode=BackupMode.CUSTOM; backupVerified=false;lastVault=null
+        output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; backupVerified=false;lastVault=null
         stage="대기";status="원본을 선택하세요."
     }
     fun mark(path:String,selected:Boolean) {
@@ -92,7 +108,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         rules=AdbSelection.change(rules,path,selected)
     }
     fun browse(relay: RelayModel, path:String?=null) = work("ADB 폴더 확인") {
-        val conn=adb ?: relay.backupConnection()
+        attemptedPath=path?.let { "/$it" } ?: "내부 저장소"
+        val conn=if(page==1) relay.backupConnection() else adb ?: relay.backupConnection()
         conn.cancelled=false
         val result=withContext(Dispatchers.IO) {
             val mounted=conn.volumes()
@@ -100,17 +117,19 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             val nodes=conn.access(vol).list(path ?: mounted.first().path.trimStart('/'))
             Triple(mounted,vol,nodes.sortedWith(compareBy<AdbNode> { !it.directory }.thenBy { it.name.lowercase() }))
         }
-        if(adb==null || volume!=result.second){
+        if(adb?.target!==conn.target || adb?.current!=true || volume!=result.second){
             rules=emptyMap(); treeScan=null; files=emptyList(); excludedFiles=0
-            if(!conn.sameDevice) { selectedApps=emptySet(); output=0; settingsIncluded=false; mode=BackupMode.CUSTOM; inventory=null }
+            if(!conn.sameDevice) { selectedApps=emptySet(); output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; inventory=null }
         }
         adb=conn; volumes=result.first; volume=result.second; directory=path ?: result.first.first().path.trimStart('/'); listing=result.third
+        attemptedPath=null
         stage="읽기 확인"; status="폴더 항목 ${listing.size}개 · 목록 조회 성공"
         if(page==1) page=2
     }
     fun analyze() {
         val conn=adb
         if(conn==null || mode==BackupMode.APPLICATION || rules.isEmpty()) { page=3; return }
+        attemptedPath=null
         val vol=requireNotNull(volume)
         val snapshot=rules.toMap()
         treeScan=null
@@ -118,7 +137,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             conn.cancelled=false
             val scan=withContext(Dispatchers.IO) {
                 require(volumes == conn.volumes()){"저장소가 변경됐습니다."}
-                scanAdbTree(vol,snapshot,conn.access(vol)) { count,size -> status="확인한 파일 ${count}개 · $size B" }
+                scanAdbTree(vol,snapshot,conn.access(vol),onDirectory={folder->status="조회 중  /$folder"}) { count,size -> status="확인한 파일 ${count}개 · $size B" }
+                    .also { require(volumes==conn.volumes()){"저장소가 변경됐습니다."} }
             }
             treeScan=scan
             stage="분석 완료"; status="ADB 파일 ${scan.files.size}개 · 제외 ${scan.skips.size}건"
@@ -263,6 +283,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     if(conn!=null) {
                         conn.cancelled=false
                         conn.check()
+                        require(volumes==conn.volumes()){"저장소가 변경됐습니다."}
                         require(conn.sameDevice || (!includeSettings && packages.isEmpty() && chosenMode==BackupMode.CUSTOM))
                     }
                     val device = if(includeSettings) DeviceEnvironmentScanner.scan(getApplication<Application>()) else null
@@ -329,12 +350,13 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             override fun read(b:ByteArray,off:Int,len:Int): Int { coroutine.ensureActive(); return super.read(b,off,len) }
                         }, password, total)
                     } ?: throw IOException("저장 후 다시 읽기 실패")
+                    if(conn!=null) require(volumes==conn.volumes()){"저장소가 변경됐습니다."}
                     check(saved == checked) { "저장 후 무결성 불일치" }
                     coroutine.ensureActive()
                     if(tmp!=null) check(tmp.renameTo(requireNotNull(internal))) { "보관함 저장 실패" }
                     val partial = export.apps.size!=packages.size || export.icons.size!=export.apps.size || tree?.skips?.isNotEmpty()==true || selectionExclusions>0 || (chosenMode==BackupMode.FULL_ACCESSIBLE && eligibleFullApps!=packages)
                     journal.update(id,if(partial) BackupJobState.PARTIALLY_COMPLETED else BackupJobState.COMPLETED,total)
-                    "${checked.size}개 항목 · $total 바이트 검증, 파일 ${cut.size}/${cut.size+selectionExclusions} · 앱 APK ${export.apps.size}/${packages.size} · 아이콘 ${export.icons.size}/${export.apps.size} · 폴더 제외 ${tree?.skips?.size?:0}건" to partial
+                    "${checked.size}개 항목 · $total 바이트 검증, 파일 ${cut.size+(tree?.files?.size?:0)}개 · 개별 제외 ${selectionExclusions}건 · 앱 APK ${export.apps.size}/${packages.size} · 아이콘 ${export.icons.size}/${export.apps.size} · 폴더 제외 ${tree?.skips?.size?:0}건" to partial
                     } catch(e:Exception) { runCatching { journal.update(id, if(e is CancellationException) BackupJobState.CANCELLED else BackupJobState.FAILED, journal.read()?.verifiedBytes ?: 0L) }; throw e }
                 }
                 backupVerified = true
@@ -630,7 +652,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     val skipped=(tree?.skips?.size?:0)+model.excludedFiles
     val count=model.files.size+(tree?.files?.size?:0)
     val hasSelection=model.rules.isNotEmpty() || model.files.isNotEmpty() || tree!=null || apps.isNotEmpty() || model.settingsIncluded
-    val targets=listOf("이 앱의 암호화 보관함","Google Drive 직접 저장","저장할 위치 직접 지정","암호화 후 다른 앱에 공유")
+    val targets=listOf("이 앱의 암호화 보관함","Google Drive 직접 저장","저장할 위치 직접 지정","Drive 앱으로 저장","암호화 후 다른 앱에 공유")
     val stages=listOf("백업 및 마이그레이션","원본 기기 확인","백업할 항목","범위와 용량","저장 위치","암호화 및 최종 확인","백업 진행","결과","복원","백업 기록","Google Drive 연결 관리","예약 및 증분 백업","고급 전송")
     val scroll=rememberScrollState()
     LaunchedEffect(page) {
@@ -640,6 +662,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     }
     LaunchedEffect(page,model.active,drive.active) {
         if(page==6 && !model.active && !drive.active) model.page=7
+        if(page==7 && model.pendingShare) {
+            model.pendingShare=false
+            model.lastVault?.let { shareVault(context,it,model.output==3) }
+        }
     }
     fun back(){
         if(page==2 && tab==0 && model.adb!=null && model.directory.isNotEmpty() && live)
@@ -726,6 +752,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     Text("페어링  ${diag.pairing}   ·   TCP  ${diag.tcp}   ·   인증  ${diag.auth}")
                     Text(if(d!=null && !relay.needsTrust)"셸 연결됨 · 저장소를 열어 읽기 권한을 확인하세요." else "무선 디버깅을 연결한 뒤 기기를 확인하세요.")
                     Button({model.browse(relay)},enabled=ready && d!=null && !relay.needsTrust && !relay.busy,modifier=Modifier.fillMaxWidth()){Text("ADB로 저장소 열기")}
+                    OutlinedButton({model.browse(relay,"")},enabled=ready && d!=null && !relay.needsTrust && !relay.busy){ Text("최상위 폴더 / 바로 열기") }
                     OutlinedButton(connect,enabled=ready){ Text("무선 ADB 연결") }
                     HorizontalDivider()
                     Text("이 기기에서 Android가 허용한 일부 파일만 선택하거나 앱만 백업할 때")
@@ -804,8 +831,11 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                 }
                 4 -> {
                     targets.forEachIndexed { i,name -> option(name,model.output==i){model.output=i} }
+                    if(model.output==3) Text("설치된 Google Drive 앱에서 계정과 저장 폴더를 직접 선택합니다. Relay의 OAuth 등록 없이 사용할 수 있습니다. 업로드 결과는 Drive 앱에서 확인하세요.")
                     if(model.output!=2) Text("앱을 삭제하면 보관함도 사라집니다. 중요한 백업은 다른 위치에도 저장하세요.")
                     Text("기기 여유 공간  "+sizeLabel(model.vaultDir.usableSpace))
+                    if(model.output==1 && model.vaultDir.usableSpace<sourceBytes*2+32L*1024*1024)
+                        Text("전송 중 암호화 사본 두 개를 보관할 공간이 부족할 수 있습니다. Drive 앱으로 저장하면 사본 하나만 사용합니다.")
                     if(model.output==1) {
                         destination()
                         Text(drive.status)
@@ -816,7 +846,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             OutlinedButton(drive::quota,enabled=ready){Text("Drive 용량 확인")}
                         }
                         if(!drive.canReceive && drive.connected && !drive.active) Text("이전 전송이 남아 있습니다. 연결 관리에서 재개 또는 정리하세요.")
-                        Text("직접 연결할 수 없으면 ‘암호화 후 다른 앱에 공유’에서 Drive 앱에 저장하세요.")
+                        Text("계정 선택 후 진행되지 않으면 ‘Drive 앱으로 저장’을 선택하세요.")
                     }
                 }
                 5 -> {
@@ -832,7 +862,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     model.lastVault?.let{ f->
                         Text("보관함  ·  ${f.name}  ·  "+sizeLabel(f.length()))
                         if(page==7) {
-                            Button({shareVault(context,f)},enabled=ready){Text("공유 또는 Drive 앱에 저장")}
+                            if(model.output>=3)Text("외부 앱에서 저장을 마치고 업로드를 확인하세요. 이 앱에서는 보관함 파일만 검증했습니다.")
+                            Button({shareVault(context,f,true)},enabled=ready){Text("Drive 앱으로 저장")}
+                            OutlinedButton({shareVault(context,f)},enabled=ready){Text("다른 앱에 공유")}
                             OutlinedButton({model.page=9},enabled=ready){Text("복원 테스트 열기")}
                         }
                     }
@@ -891,6 +923,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         }
         if(page!=0) {
             HorizontalDivider()
+            if(page==2 && model.attemptedPath!=null && model.stage=="실패") {
+                Text("${model.attemptedPath} 열기 실패 · 기존 폴더를 유지합니다. ${model.status}",color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall,maxLines=3)
+            }
             if(page in 2..5 && !live) Text("연결이 바뀌었습니다. 원본 기기를 다시 확인하세요.",color=MaterialTheme.colorScheme.error)
             Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) {
                 if(model.active || drive.active){
@@ -911,7 +946,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                                 model.createBackup(null,password.toCharArray()){f,chars->
                                     if(target==1 && drive.boundTo(remote) && folder==drive.folderId)
                                         drive.prepare(vaultUri(context,f),chars.copyOf(),true)
-                                    if(target==3) shareVault(context,f)
+                                    if(target>=3) model.pendingShare=true
                                 }
                                 password="";repeat=""
                             }

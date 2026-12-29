@@ -1,11 +1,12 @@
 import hashlib
+import json
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
-from relay_restore import AdbTarget, RestoreError, apply, build_file_plan, plan
+from relay_restore import PackageError, AdbTarget, RestoreError, apply, build_file_plan, plan
 from test_relay_package import encrypted, payload, PASSWORD
 
 class FakeAdb:
@@ -69,6 +70,21 @@ class RestoreTests(unittest.TestCase):
             self.assertEqual(fake.files,{dest+"/tree/photo.jpg":b"abc",dest+"/notes.txt":b"read me"})
             self.assertEqual(len(list(Path(folder).iterdir())),1)
             fake.assert_no_device_deletion(self)
+    def test_empty_approved_adb_tree_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dirs=["files/tree","files/tree/Device","files/tree/Device/빈 폴더"]
+            data={"scope":"user-selected-adb-tree","schema":1,"files":[],
+                  "directories":[{"path":p,"observedEmpty":p==dirs[-1]} for p in dirs]}
+            package=self.archive(folder,[("tree-index.json",json.dumps(data).encode())])
+            fake=FakeAdb();target=AdbTarget("emulator-5554",fake)
+            preview=plan(package,PASSWORD,10000,target,"fixture")
+            result=apply(package,PASSWORD,10000,folder,target,"fixture",preview,confirmed=True)
+            self.assertEqual(result["status"],"verified-files-only")
+            self.assertIn(preview["location"]["destination"]+"/tree/Device/빈 폴더",fake.dirs)
+            data["directories"].append({"path":"files/tree/.."})
+            package=self.archive(folder,[("tree-index.json",json.dumps(data).encode())])
+            with self.assertRaises((RestoreError,PackageError)):plan(package,PASSWORD,10000,target,"fixture")
+
     def test_no_approval_target_swap_existing_destination(self):
         with tempfile.TemporaryDirectory() as folder:
             package=self.archive(folder,[("files/doc.txt",b"abc")])

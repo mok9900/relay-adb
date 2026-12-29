@@ -35,6 +35,8 @@ internal data class SharedVolume(val path: String, val label: String, val user:I
         if(first=="data" || first=="persist" || first=="efs" || first=="keydata" || first=="keystore" ||
             full.contains("/android/data/") || full.endsWith("/android/data") ||
             full.contains("/android/obb/") || full.endsWith("/android/obb")) return "앱 전용 또는 기기 보안 영역"
+        if(full!="/" && relative.split('/').filter{it.isNotEmpty()}.any{ !SafTreePolicy.safeName(archiveName(it)) })
+            return "숨김·비공개 또는 지원하지 않는 이름"
         return null
     }
     companion object {
@@ -130,13 +132,14 @@ internal class SourceChanged : IOException("ADB 기기, 사용자 또는 연결�
 internal fun archiveName(name:String) = if(name.equals("Android",true)) "$name (ADB)" else name
 
 internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, access: AdbReadAccess,
-                         progress: (Int,Long)->Unit = {_,_->}): SafTreeScan {
+                         onDirectory:(String)->Unit = {}, progress: (Int,Long)->Unit = {_,_->}): SafTreeScan {
     require(rules.values.any { it })
     val files = mutableListOf<SafTreeFile>()
     val dirs = mutableListOf(SafTreeDirectory("files/tree",false))
     val skips = mutableListOf<SafTreeSkip>()
     val paths = hashSetOf<String>()
     val queue = ArrayDeque<String>().apply { add("") }
+    var foundSelection=false
     val unseen = rules.filterValues { it }.keys.toMutableSet()
     val prefix = "files/tree/" + volume.label
     val includes = mutableSetOf<String>()
@@ -152,8 +155,9 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
         access.check()
         val parent = queue.removeFirst()
         val dir = AdbSelection.child(prefix, parent.split('/').joinToString("/") { archiveName(it) }).trimEnd('/')
-        volume.exportReason(parent)?.let { skip(dir,it) }
-        if(volume.exportReason(parent)!=null) continue
+        val reason=volume.exportReason(parent)
+        if(reason!=null) {skip(dir,reason);continue}
+        onDirectory(parent)
         val rows = try {
             // Do not require read permission on traversal-only parents of a known storage root.
             if (!AdbSelection.selected(parent,rules) && parent in setOf("","storage","storage/emulated") &&
@@ -166,13 +170,13 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
             if (parent.isEmpty()) throw e
             skip(dir,"폴더 읽기 거부"); continue
         }
-        unseen.remove(parent)
+        if(unseen.remove(parent))foundSelection=true
         dirs += SafTreeDirectory(dir,rows.isEmpty())
         for (row in rows) {
             access.check()
             val relative = AdbSelection.child(parent,row.name)
             if (!AdbSelection.selected(relative,rules) && relative !in includes) {
-                if (rules[relative]==false) skip(dir,"직접 제외")
+                if (rules[relative]==false) skip("$dir/${archiveName(row.name)}","직접 제외")
                 continue
             }
             require(++visited < SafTreeWalker.MAX_ENTRIES - 12) { "항목이 너무 많습니다. 폴더별로 나누어 선택하세요." }
@@ -195,6 +199,6 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
     unseen.forEach { skip(prefix,"선택 항목이 없어졌거나 접근 불가") }
     access.check()
     progress(files.size,total)
-    require(files.isNotEmpty() || dirs.size > 2 || (rules[""] == true && skips.isEmpty())) { "읽을 수 있는 항목이 없습니다. 선택과 접근 권한을 확인하세요." }
+    require(files.isNotEmpty() || (foundSelection && dirs.any { it.observedEmpty==true })) { "읽을 수 있는 항목이 없습니다. 선택과 접근 권한을 확인하세요." }
     return SafTreeScan(files,dirs,skips, "ADB")
 }

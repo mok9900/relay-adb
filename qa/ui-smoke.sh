@@ -73,4 +73,7 @@ PY
 a exec-out screencap -p > "$out/tablet-full-accessible-selection.png"
 a shell wm size reset
 a shell wm density reset
+RELAY_QA_SYNC=ci-emulator ./gradlew :app:testDebugUnitTest -PrelayQaFixtures=true --tests "*EmulatorAdbSyncTest"
+python3 qa/report_tests.py app/build/test-results/testDebugUnitTest | tee "$out/adb-sync-test.json"
+grep -q '"skipped": 0' "$out/adb-sync-test.json"
 printf '%s\n' 'PASS: rendered Android emulator navigation, light/dark overview and wide app workspace. Backup Center rendered; no ADB pairing or live cloud account tested.' | tee "$out/result.txt"
