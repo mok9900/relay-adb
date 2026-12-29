@@ -57,7 +57,11 @@ a exec-out screencap -p > "$out/tablet-dark-apps-disconnected.png"
 ui "백업" tap
 ui "백업 및 마이그레이션"
 a exec-out screencap -p > "$out/tablet-dark-backup.png"
+ui "새 백업" tap
+ui "기본 파일 선택기 사용" tap
+ui "백업 유형  ·  사용자 선택 백업  ▾" tap
 ui "승인 범위 전체 백업" tap
+ui "앱 APK" tap
 ui "설치 앱 분석" tap
 ui "현재 사용자 읽기 가능한 앱 전체 선택" tap
 dump
@@ -69,4 +73,7 @@ PY
 a exec-out screencap -p > "$out/tablet-full-accessible-selection.png"
 a shell wm size reset
 a shell wm density reset
+RELAY_QA_SYNC=ci-emulator ./gradlew :app:testDebugUnitTest -PrelayQaFixtures=true --tests "*EmulatorAdbSyncTest"
+python3 qa/report_tests.py app/build/test-results/testDebugUnitTest | tee "$out/adb-sync-test.json"
+grep -q '"skipped": 0' "$out/adb-sync-test.json"
 printf '%s\n' 'PASS: rendered Android emulator navigation, light/dark overview and wide app workspace. Backup Center rendered; no ADB pairing or live cloud account tested.' | tee "$out/result.txt"

@@ -22,6 +22,7 @@ import java.security.cert.Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.SSLContext;
@@ -51,7 +52,7 @@ public class AdbConnection implements Closeable {
     /**
      * The last allocated local stream ID. The ID chosen for the next stream will be this value + 1.
      */
-    private int mLastLocalId;
+    private final AtomicInteger mLastLocalId = new AtomicInteger();
 
     /**
      * The input stream that this class uses to read from the socket.
@@ -212,7 +213,6 @@ public class AdbConnection implements Closeable {
         mSocket.setTcpNoDelay(true);
 
         this.mOpenedStreams = new ConcurrentHashMap<>();
-        this.mLastLocalId = 0;
         this.mConnectionThread = createConnectionThread();
     }
 
@@ -264,8 +264,7 @@ public class AdbConnection implements Closeable {
                                     waitingStream.updateRemoteId(msg.arg0);
                                     waitingStream.readyForWrite();
 
-                                    // Notify an open/write
-                                    waitingStream.notify();
+
                                 } else if (msg.command == AdbProtocol.A_WRTE) {
                                     // Got some data from our partner
                                     waitingStream.addPayload(msg.payload);
@@ -479,7 +478,7 @@ public class AdbConnection implements Closeable {
     @NonNull
     public AdbStream open(@NonNull String destination)
             throws IOException, InterruptedException, AdbPairingRequiredException {
-        int localId = ++mLastLocalId;
+        int localId = mLastLocalId.incrementAndGet();
 
         if (!mConnectAttempted) {
             throw new IllegalStateException("connect() must be called first");
@@ -491,21 +490,19 @@ public class AdbConnection implements Closeable {
         AdbStream stream = new AdbStream(this, localId);
         mOpenedStreams.put(localId, stream);
 
-        // Send OPEN
-        sendPacket(AdbProtocol.generateOpen(localId, Objects.requireNonNull(destination)));
-
-        // Wait for the connection thread to receive the OKAY
-        synchronized (stream) {
-            stream.wait();
+        try {
+            sendPacket(AdbProtocol.generateOpen(localId, Objects.requireNonNull(destination)));
+            // The peer can respond before this thread enters the monitor.
+            stream.awaitOpen(10000);
+            return stream;
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            try { stream.close(); } catch (IOException ignored) {}
+            throw failure;
         }
+    }
 
-        // Check if the OPEN request was rejected
-        if (stream.isClosed()) {
-            mOpenedStreams.remove(localId);
-            throw new ConnectException("Stream open actively rejected by remote peer.");
-        }
-
-        return stream;
+    void forgetStream(int localId, AdbStream stream) {
+        mOpenedStreams.remove(localId, stream);
     }
 
     private boolean waitForConnection(long timeout, @NonNull TimeUnit unit)
@@ -547,10 +544,7 @@ public class AdbConnection implements Closeable {
     private void cleanupStreams() {
         // Close all streams on this connection
         for (AdbStream s : mOpenedStreams.values()) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
+            s.notifyClose(false);
         }
         mOpenedStreams.clear();
     }

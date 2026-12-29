@@ -4,297 +4,174 @@ package io.github.muntashirakon.adb;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.ArrayDeque;
+import java.util.concurrent.TimeUnit;
 
 /**
- * This class abstracts the underlying ADB streams
+ * A logical ADB stream. One monitor protects data, close and ready transitions.
+ * A peer CLOSE terminates writes immediately. Already received WRTE bytes must
+ * remain readable, including the partially consumed last packet.
  */
 // Copyright 2013 Cameron Gutman
 public class AdbStream implements Closeable {
-
-    /**
-     * The AdbConnection object that the stream communicates over
-     */
     private final AdbConnection mAdbConnection;
-
-    /**
-     * The local ID of the stream
-     */
     private final int mLocalId;
-
-    /**
-     * The remote ID of the stream
-     */
     private volatile int mRemoteId;
+    private boolean mWriteReady;
+    private boolean mPeerClosed;
+    private boolean mLocalClosed;
+    private final ArrayDeque<ByteBuffer> mReadQueue = new ArrayDeque<>();
+    private long mIoTimeoutNanos;
 
-    /**
-     * Indicates whether WRTE is currently allowed
-     */
-    private final AtomicBoolean mWriteReady;
-
-    /**
-     * A queue of data from the target's WRTE packets
-     */
-    private final Queue<byte[]> mReadQueue;
-
-    /**
-     * Store data received from the first WRTE packet in order to support buffering.
-     */
-    private final ByteBuffer mReadBuffer;
-
-    /**
-     * Indicates whether the connection is closed already
-     */
-    private volatile boolean mIsClosed;
-
-    /**
-     * Whether the remote peer has closed but we still have unread data in the queue
-     */
-    private volatile boolean mPendingClose;
-
-    /**
-     * Creates a new AdbStream object on the specified AdbConnection
-     * with the given local ID.
-     *
-     * @param adbConnection AdbConnection that this stream is running on
-     * @param localId       Local ID of the stream
-     */
-    AdbStream(AdbConnection adbConnection, int localId)
-            throws IOException, InterruptedException, AdbPairingRequiredException {
-        this.mAdbConnection = adbConnection;
-        this.mLocalId = localId;
-        this.mReadQueue = new ConcurrentLinkedQueue<>();
-        this.mReadBuffer = (ByteBuffer) ByteBuffer.allocate(adbConnection.getMaxData()).flip();
-        this.mWriteReady = new AtomicBoolean(false);
-        this.mIsClosed = false;
+    AdbStream(AdbConnection adbConnection, int localId) {
+        mAdbConnection = adbConnection;
+        mLocalId = localId;
     }
 
-    public AdbInputStream openInputStream() {
-        return new AdbInputStream(this);
+    public AdbInputStream openInputStream() { return new AdbInputStream(this); }
+    public AdbOutputStream openOutputStream() { return new AdbOutputStream(this); }
+
+    /** Zero preserves the interactive terminal's indefinite idle wait. */
+    public synchronized void setIoTimeoutMillis(int millis) {
+        if (millis < 0) throw new IllegalArgumentException();
+        mIoTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
-    public AdbOutputStream openOutputStream() {
-        return new AdbOutputStream(this);
-    }
-
-    /**
-     * Called by the connection thread to indicate newly received data.
-     *
-     * @param payload Data inside the WRTE message
-     */
-    void addPayload(byte[] payload) {
-        synchronized (mReadQueue) {
-            mReadQueue.add(payload);
-            mReadQueue.notifyAll();
+    synchronized void addPayload(byte[] payload) {
+        if (!mLocalClosed && !mPeerClosed && payload != null && payload.length != 0) {
+            // Message.parse owns a fresh array for each packet.
+            mReadQueue.addLast(ByteBuffer.wrap(payload));
+            notifyAll();
         }
     }
 
-    /**
-     * Called by the connection thread to send an OKAY packet, allowing the
-     * other side to continue transmission.
-     *
-     * @throws IOException If the connection fails while sending the packet
-     */
     void sendReady() throws IOException {
-        // Generate and send a OKAY packet
         mAdbConnection.sendPacket(AdbProtocol.generateReady(mLocalId, mRemoteId));
     }
 
-    /**
-     * Called by the connection thread to update the remote ID for this stream
-     *
-     * @param remoteId New remote ID
-     */
-    void updateRemoteId(int remoteId) {
-        this.mRemoteId = remoteId;
+    void updateRemoteId(int remoteId) { mRemoteId = remoteId; }
+
+    synchronized void readyForWrite() {
+        mWriteReady = true;
+        notifyAll();
     }
 
-    /**
-     * Called by the connection thread to indicate the stream is okay to send data.
-     */
-    void readyForWrite() {
-        mWriteReady.set(true);
+    synchronized void awaitOpen(long timeoutMillis) throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        long timeout = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!mWriteReady && !mPeerClosed && !mLocalClosed) {
+            long remaining = timeout - (System.nanoTime() - start);
+            if (remaining <= 0) throw new SocketTimeoutException("ADB stream open timed out");
+            TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        }
+        if (!mWriteReady || isClosed()) {
+            throw new ConnectException("Stream open actively rejected by remote peer.");
+        }
     }
 
-    /**
-     * Called by the connection thread to notify that the stream was closed by the peer.
-     */
-    void notifyClose(boolean closedByPeer) {
-        // We don't call close() because it sends another CLSE
-        if (closedByPeer && !mReadQueue.isEmpty()) {
-            // The remote peer closed the stream, but we haven't finished reading the remaining data
-            mPendingClose = true;
+    synchronized void notifyClose(boolean closedByPeer) {
+        if (closedByPeer) {
+            mPeerClosed = true;
         } else {
-            mIsClosed = true;
+            mLocalClosed = true;
+            mReadQueue.clear();
         }
+        notifyAll();
+    }
 
-        // Notify readers and writers
-        synchronized (this) {
-            notifyAll();
-        }
-        synchronized (mReadQueue) {
-            mReadQueue.notifyAll();
+    private void awaitIo(long start) throws IOException {
+        try {
+            if (mIoTimeoutNanos == 0) {
+                wait();
+            } else {
+                long remaining = mIoTimeoutNanos - (System.nanoTime() - start);
+                if (remaining <= 0) throw new SocketTimeoutException("ADB stream idle timeout");
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw (InterruptedIOException) new InterruptedIOException("ADB wait interrupted").initCause(e);
         }
     }
 
-    /**
-     * Read bytes from the ADB daemon.
-     *
-     * @return the next byte of data, or {@code -1} if the end of the stream is reached.
-     * @throws IOException If the stream fails while waiting
-     */
-    public int read(byte[] bytes, int offset, int length) throws IOException {
-        if (mReadBuffer.hasRemaining()) {
-            return readBuffer(bytes, offset, length);
+    private static void bounds(byte[] bytes, int offset, int length) {
+        if (offset < 0 || length < 0 || offset > bytes.length - length) {
+            throw new IndexOutOfBoundsException();
         }
-        // Buffer has no data, grab from the queue
-        synchronized (mReadQueue) {
-            byte[] data;
-            // Wait for the connection to close or data to be received
-            while ((data = mReadQueue.poll()) == null && !mIsClosed) {
-                try {
-                    mReadQueue.wait();
-                } catch (InterruptedException e) {
-                    //noinspection UnnecessaryInitCause
-                    throw (IOException) new IOException().initCause(e);
-                }
-            }
-            // Add data to the buffer
-            if (data != null) {
-                mReadBuffer.clear();
-                mReadBuffer.put(data);
-                mReadBuffer.flip();
-                if (mReadBuffer.hasRemaining()) {
-                    return readBuffer(bytes, offset, length);
-                }
-            }
-
-            if (mIsClosed) {
-                throw new IOException("Stream closed.");
-            }
-
-            if (mPendingClose && mReadQueue.isEmpty()) {
-                // The peer closed the stream, and we've finished reading the stream data, so this stream is finished
-                mIsClosed = true;
-            }
-        }
-
-        return -1;
     }
 
-    private int readBuffer(byte[] bytes, int offset, int length) {
-        int count = 0;
-        for (int i = offset; i < offset + length; ++i) {
-            if (mReadBuffer.hasRemaining()) {
-                bytes[i] = mReadBuffer.get();
-                ++count;
-            }
+    public synchronized int read(byte[] bytes, int offset, int length) throws IOException {
+        bounds(bytes, offset, length);
+        if (length == 0) return 0;
+        long start = System.nanoTime();
+        while (mReadQueue.isEmpty()) {
+            if (mPeerClosed || mLocalClosed) return -1;
+            awaitIo(start);
         }
-        return count;
+        ByteBuffer head = mReadQueue.getFirst();
+        int n = Math.min(length, head.remaining());
+        head.get(bytes, offset, n);
+        if (!head.hasRemaining()) mReadQueue.removeFirst();
+        return n;
     }
 
-    /**
-     * Sends a WRTE packet with a given byte array payload. It does not flush the stream.
-     *
-     * @param bytes Payload in the form of a byte array
-     * @throws IOException If the stream fails while sending data
-     */
+    private synchronized void awaitWrite() throws IOException {
+        long start = System.nanoTime();
+        while (!mWriteReady && !mLocalClosed && !mPeerClosed) awaitIo(start);
+        if (mLocalClosed || mPeerClosed) throw new IOException("Stream closed");
+        mWriteReady = false;
+    }
+
     public void write(byte[] bytes, int offset, int length) throws IOException {
-        synchronized (this) {
-            // Make sure we're ready for a WRTE
-            while (!mIsClosed && !mWriteReady.compareAndSet(true, false)) {
-                try {
-                    wait();
-                } catch (InterruptedException e) {
-                    //noinspection UnnecessaryInitCause
-                    throw (IOException) new IOException().initCause(e);
-                }
-            }
-
-            if (mIsClosed) {
-                throw new IOException("Stream closed");
-            }
-        }
-        // Split and send data as WRTE packet
-        // TODO: A WRITE message may not be sent until a READY message is received.
-        //  Once a WRITE message is sent, an additional WRITE message may not be
-        //  sent until another READY message has been received.  Recipients of
-        //  a WRITE message that is in violation of this requirement will CLOSE
-        //  the connection.
+        bounds(bytes, offset, length);
+        if (length == 0) return;
         int maxData;
         try {
             maxData = mAdbConnection.getMaxData();
         } catch (InterruptedException | AdbPairingRequiredException e) {
-            //noinspection UnnecessaryInitCause
-            throw (IOException) new IOException().initCause(e);
+            throw new IOException(e);
         }
-        while (length != 0) {
-            if (length <= maxData) {
-                mAdbConnection.sendPacket(AdbProtocol.generateWrite(mLocalId, mRemoteId, bytes, offset, length));
-                offset = offset + length;
-                length = 0;
-            } else { // if (length > maxData) {
-                mAdbConnection.sendPacket(AdbProtocol.generateWrite(mLocalId, mRemoteId, bytes, offset, maxData));
-                offset = offset + maxData;
-                length = length - maxData;
-            }
+        if (maxData <= 0) throw new IOException("Invalid ADB packet size");
+        while (length > 0) {
+            awaitWrite();
+            int n = Math.min(length, maxData);
+            mAdbConnection.sendPacket(AdbProtocol.generateWrite(mLocalId, mRemoteId, bytes, offset, n));
+            offset += n;
+            length -= n;
         }
     }
 
     public void flush() throws IOException {
-        if (mIsClosed) {
-            throw new IOException("Stream closed");
+        synchronized (this) {
+            if (mLocalClosed) throw new IOException("Stream closed");
+            // Each WRTE has already flushed. A short reply can race with this flush.
+            if (mPeerClosed) return;
         }
         mAdbConnection.flushPacket();
     }
 
-    /**
-     * Closes the stream. This sends a close message to the peer.
-     *
-     * @throws IOException If the stream fails while sending the close message.
-     */
     @Override
     public void close() throws IOException {
+        boolean sendClose;
         synchronized (this) {
-            // This may already be closed by the remote host
-            if (mIsClosed)
-                return;
-
-            // Notify readers/writers that we've closed
+            if (mLocalClosed) return;
+            sendClose = !mPeerClosed && mRemoteId != 0;
             notifyClose(false);
         }
-
-        mAdbConnection.sendPacket(AdbProtocol.generateClose(mLocalId, mRemoteId));
+        mAdbConnection.forgetStream(mLocalId, this);
+        if (sendClose) mAdbConnection.sendPacket(AdbProtocol.generateClose(mLocalId, mRemoteId));
     }
 
-    /**
-     * Returns whether the stream is closed or not
-     *
-     * @return True if the stream is close, false if not
-     */
-    public boolean isClosed() {
-        return mIsClosed;
+    public synchronized boolean isClosed() {
+        return mLocalClosed || (mPeerClosed && mReadQueue.isEmpty());
     }
 
-    /**
-     * Returns an estimate of available data.
-     *
-     * @return an estimate of the number of bytes that can be read from this stream without blocking.
-     * @throws IOException if the stream is close.
-     */
-    public int available() throws IOException {
-        synchronized (this) {
-            if (mIsClosed) {
-                throw new IOException("Stream closed.");
-            }
-            if (mReadBuffer.hasRemaining()) {
-                return mReadBuffer.remaining();
-            }
-            byte[] data = mReadQueue.peek();
-            return data == null ? 0 : data.length;
-        }
+    public synchronized int available() {
+        ByteBuffer head = mReadQueue.peekFirst();
+        return head == null ? 0 : head.remaining();
     }
 }

@@ -19,6 +19,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 
+private class DriveFull: IOException()
 private class WifiTransferRequired : IOException("Wi-Fi 전용 전송 설정")
 internal data class DriveBackupRow(val id: String, val name: String, val bytes: Long, val sha: String)
 internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
@@ -102,7 +103,9 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         job = viewModelScope.launch {
             try { operation() }
             catch (e: CancellationException) { status = "중단됨. 같은 세션에서 다시 시작할 수 있습니다."; throw e }
+            catch (e: DriveFull) { status="Drive 여유 공간이 부족합니다. 저장 공간을 확보한 뒤 다시 시도하세요." }
             catch (e: WifiTransferRequired) { status = "Wi-Fi 전용 설정에 따라 전송 중단. Wi-Fi 연결 후 재개하세요." }
+            catch (e: DriveHttpFailure) { status = driveFailureHint(e) }
             catch (e: DriveAuthorizationRequired) { status = "Google 승인 갱신 필요. 같은 계정과 폴더로 다시 연결하세요." }
             catch (e: Exception) { status = "작업 실패 (${e.javaClass.simpleName}). 원본을 변경하지 않았습니다." }
             finally { active = false }
@@ -110,16 +113,26 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     }
     fun attach(d: DriveDestination) = work("선택된 폴더 검증") {
         val p=d.provider(); val id=d.folderId; val label=d.accountEmail
-        val info = withContext(Dispatchers.IO) { p.folder(id) }
+        val info = try { withContext(Dispatchers.IO) {
+            require(p.account().getString("permissionId")==d.binding())
+            p.folder(id)
+        } } catch(e:Exception) { d.disconnect(); throw e }
         // Changing account/folder invalidates the live upload session, not user files.
         if (folderId != id || destination?.binding() != d.binding()) { downloadRow = null; downloadedVerified=false; hasDownload = false; rows = emptyList(); nextPage = null; moreAvailable = false }
         destination?.disconnect(); destination=d
         provider = p; connected=true; folderId = id; folderName = info.getString("name"); account = label
         status = "선택 폴더 확인 완료"
     }
+    val canReceive get() = connected && !active && vaultReady && !vaultPending && !vaultBlocked && artifact==null
+    fun boundTo(approved:DriveDestination?) = approved!=null && approved===destination && canReceive
+    fun approvedDestination() = destination.takeIf { canReceive }
     fun disconnect() {
         if (active) return
         destination?.disconnect(); destination=null; provider = null; connected=false; rows = emptyList()
+        account = ""; folderId = ""; folderName = ""
+        if (!vaultPending && !vaultBlocked) {
+            staged?.delete(); staged = null; artifact = null; session = null
+        }
         nextPage = null; moreAvailable = false; downloadedVerified=false;hasDownload=false;downloadRow=null;status = "앱에서 Drive 연결 정보 제거 완료. 암호화된 중단 파일은 명시적 정리 전까지 유지."
     }
     fun stop() { job?.cancel() }
@@ -153,8 +166,10 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         downloadedVerified=false;hasDownload=false;downloadRow=null
         status = "새 폴더 선택 완료"
     }
-    fun prepare(uri: Uri, password: CharArray) {
+    fun prepare(uri: Uri, password: CharArray, autoUpload:Boolean=false) {
         if (active || !vaultReady || vaultPending || vaultBlocked) { password.fill('\u0000'); return }
+        // A failed replacement must never leave the preceding file available to send.
+        staged?.delete(); staged = null; artifact = null; session = null
         work("선택 패키지 인증") {
             val result = withContext(Dispatchers.IO) {
                 val f = temp()
@@ -180,21 +195,31 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
             }
             staged?.delete(); staged = result.file; artifact = result; session = null
             status = "암호화 및 체크섬 검증 완료. 업로드 승인 대기."
+            if(autoUpload) uploadVerified()
         }
     }
-    fun upload() = work("Drive 업로드") {
+    fun upload() = work("Drive 업로드") { uploadVerified() }
+    private suspend fun uploadVerified() {
+        status="Drive 전송 준비 중"
         val p = provider ?: throw DriveAuthorizationRequired()
         val a = artifact ?: throw IOException("검증 패키지 없음")
         networkAllowed()
         val id = folderId
         val existing = session
         require(existing==null || existing.folderId==id) { "이전 승인 폴더를 다시 선택하세요." }
+        if(existing==null) withContext(Dispatchers.IO) {
+            val q=p.quota().optJSONObject("storageQuota")
+            val limit=q?.optString("limit")?.toLongOrNull()
+            val used=q?.optString("usage")?.toLongOrNull()
+            if(limit!=null && used!=null && limit-used<a.bytes) throw DriveFull()
+        }
         val uploadSession = withContext(Dispatchers.IO) { val s=existing ?: p.beginUpload(id,a,UUID.randomUUID().toString());vault.save(s,a.file);s }
         session = uploadSession;vaultPending=true;savedPending=PendingDriveUpload(uploadSession,a.file)
         val result = withContext(Dispatchers.IO) {
             val ctx = currentCoroutineContext()
             val response = p.upload(uploadSession,a,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
-            p.verifyUpload(response,a)
+            status="원격 파일 및 SHA-256 확인 중"
+            p.verifyUpload(response,a,uploadSession)
         }
         withContext(Dispatchers.IO){vault.clear()}
         savedPending=null;vaultPending=false;session = null; artifact = null; staged?.delete(); staged=null

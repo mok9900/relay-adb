@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      sign_parallel:
+        description: 'Build the independent parallel package with its pinned, persistent signing identity'
+        type: boolean
+        default: false
       publish_signed:
         description: 'Publish with the pinned release certificate (requires repository signing secrets)'
         type: boolean
@@ -19,6 +23,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
+      - name: Refuse mixed channels or non-main signing
+        if: github.event_name == 'workflow_dispatch' && ((inputs.publish_signed && inputs.sign_parallel) || ((inputs.publish_signed || inputs.sign_parallel) && github.ref != 'refs/heads/main'))
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -50,53 +57,38 @@ jobs:
         run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
       - name: Summarize verified JUnit results
         run: python3 qa/report_tests.py app/build/test-results/testDebugUnitTest
-      - name: Build independently installable parallel preview (never a canonical upgrade)
-        if: github.event_name == 'pull_request' && github.head_ref == 'feat/70-backup-continuation'
+      - name: Preserve canonical input and build the independent parallel package
         run: |
-          ./gradlew --no-daemon :app:assembleDebug -PrelayParallel=true
-          mkdir -p parallel-preview
-          cp app/build/outputs/apk/debug/app-debug.apk parallel-preview/Relay-ADB-Parallel.apk
-          bt="$ANDROID_HOME/build-tools/35.0.0"
-          "$bt/aapt2" dump badging parallel-preview/Relay-ADB-Parallel.apk > parallel-preview/badging.txt
-          grep -q "^package: name='kr.dot.relay.parallel' " parallel-preview/badging.txt
-          "$bt/apksigner" verify --verbose --print-certs parallel-preview/Relay-ADB-Parallel.apk > parallel-preview/signature.txt
-          (cd parallel-preview && sha256sum Relay-ADB-Parallel.apk > SHA256SUMS)
-          cat parallel-preview/SHA256SUMS
-          grep '^package:' parallel-preview/badging.txt
-          printf '%s\n' 'Separate diagnostic application; independent package, settings, ADB identity and temporary CI debug signing certificate. Does not update or replace kr.dot.relay. No canonical release or persistent update compatibility is claimed.' > parallel-preview/README.txt
-      - name: Upload independently installable preview
-        if: github.event_name == 'pull_request' && github.head_ref == 'feat/70-backup-continuation'
+          mkdir -p ci-unsigned
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ci-unsigned/app-release-unsigned.apk
+          ./gradlew --no-daemon :app:assembleRelease -PrelayParallel=true
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ci-unsigned/parallel-release-unsigned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging ci-unsigned/parallel-release-unsigned.apk > "$RUNNER_TEMP/parallel-badging"
+          grep -Fq "package: name='kr.dot.relay.parallel' " "$RUNNER_TEMP/parallel-badging"
+      - name: Sign independent parallel artifact on manual request
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.sign_parallel && !inputs.publish_signed
+        env:
+          RELAY_PARALLEL_KEYSTORE_B64: ${{ secrets.RELAY_PARALLEL_KEYSTORE_B64 }}
+          RELAY_PARALLEL_KEYSTORE_PASSWORD: ${{ secrets.RELAY_PARALLEL_KEYSTORE_PASSWORD }}
+          RELAY_PARALLEL_CERT_SHA256: ${{ vars.RELAY_PARALLEL_CERT_SHA256 }}
+        run: python3 distribution/sign_apk.py sign --ci --channel parallel --apk ci-unsigned/parallel-release-unsigned.apk --out parallel-delivery
+      - name: Archive verified parallel APK separately
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.sign_parallel && !inputs.publish_signed
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: relay-parallel-preview
-          path: parallel-preview/
+          name: relay-signed-parallel
+          path: parallel-delivery/
           if-no-files-found: error
           retention-days: 14
       - name: Sign APK with the provisioned, pinned release key
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed && !inputs.sign_parallel
         env:
           RELAY_APK_KEYSTORE_B64: ${{ secrets.RELAY_APK_KEYSTORE_B64 }}
           RELAY_APK_KEYSTORE_PASSWORD: ${{ secrets.RELAY_APK_KEYSTORE_PASSWORD }}
         run: |
-          : "${RELAY_APK_KEYSTORE_B64:?Configure the persistent release keystore secret first}"
-          : "${RELAY_APK_KEYSTORE_PASSWORD:?Configure the release keystore password secret first}"
-          umask 077
-          ks="$RUNNER_TEMP/relay-release.p12"
-          trap 'rm -f "$ks"' EXIT
-          printf '%s' "$RELAY_APK_KEYSTORE_B64" | base64 -d > "$ks"
-          mkdir -p delivery
-          bt="$ANDROID_HOME/build-tools/35.0.0"
-          "$bt/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/relay-aligned.apk"
-          "$bt/apksigner" sign --ks-type PKCS12 --ks "$ks" --ks-key-alias relay --ks-pass env:RELAY_APK_KEYSTORE_PASSWORD --out delivery/Relay-ADB.apk "$RUNNER_TEMP/relay-aligned.apk"
-          "$bt/apksigner" verify --verbose --print-certs delivery/Relay-ADB.apk | tee delivery/signature.txt
-          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' delivery/signature.txt)"
-          expected="$(tr -d '\r\n' < distribution/apk-signer-sha256.txt)"
-          test "$actual" = "$expected"
-          ( cd delivery && sha256sum Relay-ADB.apk > SHA256SUMS )
-          digest="$(cut -d ' ' -f 1 delivery/SHA256SUMS)"
-          apk_bytes="$(stat -c%s delivery/Relay-ADB.apk)"
-          jq --arg git "$GITHUB_SHA" --arg sha "$digest" --arg cert "$actual" --argjson bytes "$apk_bytes" \
-            '. + {gitSha: $git, buildId: ("relay-" + (.versionCode|tostring) + "-" + $git), apkSha256: $sha, certificateSha256: $cert, apkBytes: $bytes}' distribution/version.json > delivery/build.json
+          python3 distribution/sign_apk.py sign --ci --channel production --apk ci-unsigned/app-release-unsigned.apk --out delivery
+          jq -s --arg git "$GITHUB_SHA" '.[0] + .[1] | . + {gitSha: $git, buildId: ("relay-" + (.versionCode|tostring) + "-" + $git)}' distribution/version.json delivery/build.json > "$RUNNER_TEMP/metadata.json"
+          mv "$RUNNER_TEMP/metadata.json" delivery/build.json
       - name: Upload verification reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -111,11 +103,11 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: relay-ci-unsigned
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          path: ci-unsigned/
           if-no-files-found: error
           retention-days: 14
       - name: Upload pinned-cert distribution
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed && !inputs.sign_parallel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: relay-signed-release
@@ -123,7 +115,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   prerelease:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_signed && !inputs.sign_parallel
     needs: build
     runs-on: ubuntu-24.04
     concurrency:

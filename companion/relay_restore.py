@@ -11,12 +11,12 @@ import shutil
 import subprocess
 import unicodedata
 import warnings
-from relay_package import PackageError, path_parts, portable_key, verify, stage_extract
+from relay_package import PackageError, path_parts, portable_key, parse, stage_extract
 
 SERIAL=re.compile(r"[A-Za-z0-9_.:\-\[\]]{1,128}")
 LABEL=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 EXTENSIONS=set("""jpg jpeg png webp heic heif gif bmp tiff dng mp4 m4v mov webm mkv avi 3gp
-mp3 wav m4a aac ogg opus flac amr pdf doc docx xls xlsx ppt pptx odt ods odp txt""".split())
+mp3 wav m4a aac ogg opus flac amr pdf doc docx xls xlsx ppt pptx odt ods odp txt csv md srt""".split())
 SENSITIVE=re.compile(r"credential|password|passphrase|passwd|keystore|keychain|private.?key|token|cookie|session|auth|secret|recovery|login|backup|암호|비밀번호|인증|토큰|쿠키|보안키|복구키",re.I)
 UNSAFE=set("\\:;\x60$|&<>\"'*?%")
 class RestoreError(RuntimeError): pass
@@ -120,28 +120,63 @@ class AdbTarget:
         need(re.match(r"^[0-9a-fA-F]{64}\s",raw) and raw[:64].lower()==digest,
              "restored SHA-256 differs")
 
+def tree_directories(index,records):
+    if index is None:return []
+    try:
+        meta=json.loads(index)
+        need(meta["schema"]==1 and meta["scope"] in ("user-selected-adb-tree","user-selected-saf-tree"),"invalid tree scope")
+        rows=meta["directories"]
+        need(isinstance(rows,list) and isinstance(meta["files"],list) and len(rows)<=100000,"invalid directory count")
+        expected={r["path"]:r["bytes"] for r in records if r["path"].startswith("files/tree/")}
+        declared={r["path"]:r["size"] for r in meta["files"]}
+        need(len(declared)==len(meta["files"]) and declared==expected,"file manifest mismatch")
+        names={d["path"] for d in rows}
+        need(len(names)==len(rows) and "files/tree" in names,"invalid directories")
+        aliases=set()
+        for path in names|set(expected):
+            parts,_=path_parts(path)
+            key="/".join(portable_key(p) for p in parts)
+            need(key not in aliases and (path=="files/tree" or path.rsplit("/",1)[0] in names),"invalid tree hierarchy")
+            aliases.add(key)
+        need(names.isdisjoint(expected),"directory file collision")
+        parents={path.rsplit("/",1)[0] for path in names|set(expected)}
+        need(all(row.get("observedEmpty") is not True or row["path"] not in parents for row in rows),"invalid empty directory")
+        # The same name, length, normalization and private-data checks apply to empty folders.
+        return sorted((path[6:] for path in names if path.startswith("files/tree") and
+                       shared_relative(path+"/dir.txt") is not None),key=lambda p:(p.count("/"),p))
+    except (ValueError,KeyError,TypeError,RecursionError,UnicodeError) as exc:
+        raise RestoreError("invalid tree index") from exc
+
 def plan(package,password,max_bytes,target,label):
-    result=verify(package,password,max_bytes)
+    with open(package,"rb") as raw:result=parse(raw,password,max_bytes,include_tree=True)
+    folders=tree_directories(result.get("treeIndex"),result["records"])
     selected=build_file_plan(result)
     location=target.inspect(label)
     byte_total=sum(r["bytes"] for r in selected)
-    return {"targetSerial":target.serial,"archiveFiles":result["files"],"selected":selected,"excluded":result["files"]-len(selected),
+    return {"directories":folders,"targetSerial":target.serial,"archiveFiles":result["files"],"selected":selected,"excluded":result["files"]-len(selected),
             "restoreBytes":byte_total,"location":location,"capacityOk":byte_total<=location["freeBytes"]}
 
 def apply(package,password,max_bytes,staging_parent,target,label,approved_plan,*,confirmed=False):
     need(confirmed,"restore not explicitly approved")
-    need(approved_plan["capacityOk"] and approved_plan["selected"],"no eligible files or insufficient capacity")
+    need(approved_plan["capacityOk"] and (approved_plan["selected"] or approved_plan["directories"]),"no eligible files or insufficient capacity")
     need(target.serial==approved_plan["targetSerial"],"target serial changed")
     stage,result=stage_extract(package,password,max_bytes,staging_parent)
     verified=0;attempted=False
     try:
         need(build_file_plan(result)==approved_plan["selected"],"archive changed since approved plan")
+        index=stage/"tree-index.json"
+        if index.is_file():need(index.stat().st_size<=32_000_000,"tree index exceeds size limit")
+        folders=tree_directories(index.read_bytes() if index.is_file() else None,result["records"])
+        need(folders==approved_plan["directories"],"directory plan changed")
         location=target.inspect(label)
         need(location["destination"]==approved_plan["location"]["destination"] and
              location["user"]==approved_plan["location"]["user"],"target changed since plan")
         need(approved_plan["restoreBytes"]<=location["freeBytes"],"insufficient target space")
         root=location["destination"];user=location["user"]
         attempted=True;target.mkdir_new(root,user);dirs={root}
+        for folder in folders:
+            path=root+"/"+folder
+            target.mkdir_new(path,user);dirs.add(path)
         for record in approved_plan["selected"]:
             parts=record["relative"].split("/")
             for i in range(1,len(parts)):

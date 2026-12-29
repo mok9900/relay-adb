@@ -24,7 +24,7 @@ internal object SafTreePolicy {
         "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "tiff", "dng",
         "mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp",
         "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "amr",
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "txt"
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "txt", "csv", "md", "srt"
     )
     fun collisionKey(path: String): String = Normalizer.normalize(path, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
     fun safeName(name: String): Boolean {
@@ -42,7 +42,7 @@ internal object SafTreePolicy {
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
-                "application/vnd.oasis.opendocument.presentation", "text/plain")
+                "application/vnd.oasis.opendocument.presentation", "text/plain", "text/csv", "text/markdown")
     }
     fun requirePrefix(path: String) {
         val parts = path.split('/')
@@ -73,17 +73,17 @@ data class SafTreeDirectory(val path: String, val observedEmpty: Boolean?)
 data class SafTreeSkip(val parentPath: String, val reason: String)
 
 data class SafTreeScan(
-    val files: List<SafTreeFile>, val directories: List<SafTreeDirectory>, val skips: List<SafTreeSkip>
+    val files: List<SafTreeFile>, val directories: List<SafTreeDirectory>, val skips: List<SafTreeSkip>, val backend: String = "SAF"
 ) {
     /** False even for deliberate exclusions: never infer deletion tombstones from partial traversal. */
     val completeForIncremental get() = skips.isEmpty()
     fun sources() = files.map { file -> PortableBackup.Source(file.path, file.length, file::open) }
     /** Only encrypted package metadata; no document IDs/URI grant data in the manifest. */
-    fun manifestJson() = JSONObject().put("schema", 1).put("scope", "user-selected-saf-tree")
+    fun manifestJson() = JSONObject().put("schema", 1).put("scope", if(backend=="ADB") "user-selected-adb-tree" else "user-selected-saf-tree")
         .put("completeForIncremental", completeForIncremental)
         .put("files", JSONArray(files.map {
             JSONObject().put("path", it.path).put("size", it.length).put("mime", it.mimeType)
-                .put("modifiedMillis", it.modifiedMillis ?: JSONObject.NULL).put("backend", "SAF")
+                .put("modifiedMillis", it.modifiedMillis ?: JSONObject.NULL).put("backend", backend)
         })).put("directories", JSONArray(directories.map {
             JSONObject().put("path", it.path).put("observedEmpty", it.observedEmpty ?: JSONObject.NULL)
         })).put("skips", JSONArray(skips.map {

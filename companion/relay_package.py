@@ -147,7 +147,7 @@ class Frames:
     def exact(self,n):
         return read_exact(self,n)
 
-def parse(raw, password, max_bytes, stage=None):
+def parse(raw, password, max_bytes, stage=None, *, include_tree=False):
     """Return verified records; stage, if supplied, must be an exclusively owned empty directory."""
     require(isinstance(max_bytes,int) and 0 <= max_bytes <= MAX_LONG,"invalid approved size limit")
     frames = Frames(raw,password)
@@ -155,6 +155,7 @@ def parse(raw, password, max_bytes, stage=None):
     require(0 <= count <= MAX_ENTRIES,"invalid entry count")
     names=set(); directories=set(); folded={}; folded_dirs={}; total=0; path_chars=0
     records=[]
+    tree_index=None
     for _ in range(count):
         name_len=struct.unpack(">H",frames.exact(2))[0]
         name=decode_mutf8(frames.exact(name_len))
@@ -186,10 +187,15 @@ def parse(raw, password, max_bytes, stage=None):
                 # Stage created privately, every file exclusive; no overwrite.
                 fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_BINARY",0),0o600)
                 handle=os.fdopen(fd,"wb")
+            capture=include_tree and name=="tree-index.json"
+            if capture:
+                require(length<=32_000_000,"tree index exceeds size limit")
+                tree_index=bytearray()
             remaining=length
             while remaining:
                 chunk=frames.exact(min(remaining,64*1024))
                 digest.update(chunk)
+                if capture:tree_index.extend(chunk)
                 if handle is not None:handle.write(chunk)
                 remaining-=len(chunk)
             expected=frames.exact(32)
@@ -198,7 +204,9 @@ def parse(raw, password, max_bytes, stage=None):
             if handle is not None:handle.close()
         records.append({"path":name,"bytes":length,"sha256":digest.hexdigest()})
     require(frames.read(1)==b"","unexpected payload data")
-    return {"version":frames.version,"files":count,"bytes":total,"records":records}
+    result={"version":frames.version,"files":count,"bytes":total,"records":records}
+    if tree_index is not None:result["treeIndex"]=tree_index
+    return result
 
 def verify(package,password,max_bytes):
     with open(package,"rb") as raw:
