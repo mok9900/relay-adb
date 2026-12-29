@@ -21,9 +21,7 @@ internal class SharedConnection(
     }
     fun interrupt() { stream.getAndSet(null)?.let { runCatching { it.close() } } }
     private fun run(command: String): String {
-        check()
-        val result = transport.run(command)
-        check()
+        val result = readAdbQuery("ADB 정보 조회", ::check) { transport.run(command) }
         if (result.exit != 0 || result.truncated) throw SourceDenied()
         return result.stdout.trimEnd('\n','\r')
     }
@@ -56,7 +54,7 @@ internal class SharedConnection(
     }
     private fun start(): AdbStream {
         check()
-        val s = transport.openStream("sync:")
+        val s = transport.openStream("sync:").apply { setIoTimeoutMillis(12000) }
         if (!stream.compareAndSet(null,s)) { s.close(); error("이미 사용 중인 ADB 스트림입니다.") }
         try { check(); return s } catch (e: Exception) { finish(s); throw e }
     }
@@ -67,10 +65,13 @@ internal class SharedConnection(
             user()
             val path = checkedPath(volume,relative)
             run("p=$path; test -d \"\$p\" && test -r \"\$p\" && test -x \"\$p\"")
-            val s = start()
-            val items = try {
-                AdbListProtocol.list(s.openInputStream(),s.openOutputStream(),volume.absolute(relative))
-            } finally { finish(s) }
+            val items = readAdbQuery("폴더 목록", ::check) {
+                // Discard incomplete DENT data. Every try owns a fresh Sync channel.
+                val s = start()
+                try {
+                    AdbListProtocol.list(s.openInputStream(),s.openOutputStream(),volume.absolute(relative))
+                } finally { finish(s) }
+            }
             check()
             // LIST on older adbd can return DONE for an inaccessible directory.
             if (items.isEmpty()) run("ls -A $path >/dev/null")

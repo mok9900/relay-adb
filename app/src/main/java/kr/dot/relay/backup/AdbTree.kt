@@ -154,6 +154,7 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
     val paths = hashSetOf<String>()
     val queue = ArrayDeque<String>().apply { add("") }
     var foundSelection=false
+    var interrupted:AdbQueryInterrupted?=null
     val unseen = rules.filterValues { it }.keys.toMutableSet()
     val prefix = "files/tree/" + volume.label
     val includes = mutableSetOf<String>()
@@ -181,6 +182,14 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
                     .map { it.removePrefix(if(parent.isEmpty()) "" else "$parent/").substringBefore('/') }.distinct()
                     .map { AdbNode(it,0x4000,0,0) }
             } else access.list(parent)
+        } catch (e: AdbQueryInterrupted) {
+            // Keep siblings readable but never publish partial rows for this folder.
+            access.check()
+            if (parent.isEmpty()) throw e
+            interrupted=e
+            unseen.remove(parent)
+            skip(dir,"ADB 응답 중단 · 다시 분석 필요")
+            continue
         } catch (e: SourceDenied) {
             if (parent.isEmpty()) throw e
             skip(dir,"폴더 읽기 거부")
@@ -207,7 +216,15 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
             if (!paths.add(SafTreePolicy.collisionKey(path))) { skip(dir,"이름 충돌"); continue }
             if (row.directory) { queue.addLast(relative); continue }
             if (!AdbSelection.selected(relative,rules)) continue
-            val stamp = try { access.stamp(relative) } catch (e: SourceDenied) { skip(path,"파일 읽기 거부 또는 변경"); continue }
+            val stamp = try {
+                access.stamp(relative)
+            } catch (e: AdbQueryInterrupted) {
+                access.check()
+                interrupted=e
+                unseen.remove(relative)
+                skip(path,"ADB 응답 중단 · 다시 분석 필요")
+                continue
+            } catch (e: SourceDenied) { skip(path,"파일 읽기 거부 또는 변경"); continue }
             unseen.remove(relative)
             total = Math.addExact(total,stamp.length)
             files += SafTreeFile(path,stamp.length,row.mime,stamp.modified) { access.open(relative,stamp) }
@@ -217,6 +234,7 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
     unseen.forEach { skip(prefix,"선택 항목이 없어졌거나 접근 불가") }
     access.check()
     progress(files.size,total)
+    if(files.isEmpty() && interrupted!=null) throw interrupted
     require(files.isNotEmpty() || (foundSelection && dirs.any { it.observedEmpty==true })) { "읽을 수 있는 항목이 없습니다. 선택과 접근 권한을 확인하세요." }
     return SafTreeScan(files,dirs,skips, "ADB")
 }

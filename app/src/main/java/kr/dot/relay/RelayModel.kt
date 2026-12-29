@@ -122,8 +122,11 @@ internal class RelayModel(app: Application) : AndroidViewModel(app) {
         check(!needsTrust && !busy && !terminalOpen && !UpdateCoordinator.blocksAdb(getApplication())) {
             "기기 확인을 마치고 셸 또는 다른 작업을 종료하세요."
         }
+        // Do not block Compose on the manager monitor while OPEN is pending on I/O.
+        val wire = requireNotNull(t.adbConnection) { "무선 ADB를 다시 연결하세요." }
         return SharedConnection(d, t) {
-            transport === t && device === d && !needsTrust && !busy && !terminalOpen && t.isConnected
+            transport === t && device === d && !needsTrust && !busy && !terminalOpen &&
+                wire.isConnected && wire.isConnectionEstablished
         }
     }
     private var pty: AdbStream? = null

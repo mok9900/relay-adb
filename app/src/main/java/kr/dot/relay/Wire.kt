@@ -15,7 +15,8 @@ object ShellV2 {
         var truncated = false
         while (true) {
             val id = input.read()
-            if (id !in 1..3) throw IOException("Missing shell exit status or invalid channel ($id).")
+            if (id < 0) throw java.io.EOFException("Missing shell exit status.")
+            if (id !in 1..3) throw IOException("Invalid shell channel ($id).")
             val count = Integer.reverseBytes(input.readInt())
             if (count < 0 || count > 16 * 1024 * 1024) throw IOException("Invalid shell frame size.")
             if (id == 3) {

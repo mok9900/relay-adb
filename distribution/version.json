@@ -1,10 +1,10 @@
 {
   "applicationId": "kr.dot.relay",
-  "versionName": "0.2.12",
-  "versionCode": 14,
+  "versionName": "0.2.13",
+  "versionCode": 15,
   "releaseChannel": "stable",
-  "releaseSequence": 14,
-  "adbEngine": "libadb-3.1.1-relay.2",
+  "releaseSequence": 15,
+  "adbEngine": "libadb-3.1.1-relay.3",
   "hotfixEngine": 2,
   "configSchema": 2,
   "databaseSchema": 0,
@@ -36,7 +36,8 @@
     "installed-oauth-fingerprints",
     "adb-shared-tree-selection",
     "drive-destination-recovery",
-    "staged-backup-workflow"
+    "staged-backup-workflow",
+    "adb-stream-close-and-query-recovery"
   ],
   "defaultsSha256": "c93a3eaa7fed1f6f9d92de9c0cbe2f9a24482cd53d793a9cfdec590664d457fd"
 }

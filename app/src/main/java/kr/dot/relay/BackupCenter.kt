@@ -74,6 +74,11 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     var output by mutableStateOf(0)
     var pendingShare by mutableStateOf(false)
     var attemptedPath by mutableStateOf<String?>(null); private set
+    var retryScan by mutableStateOf(false); private set
+    fun retryFolder(relay:RelayModel) {
+        val previous=attemptedPath ?: return
+        browse(relay,previous.takeIf { it.startsWith("/") }?.removePrefix("/"))
+    }
     fun markVisible(items:List<AdbNode>){
         if(active)return
         val vol=volume ?: return
@@ -100,7 +105,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         if(active) return
         adb = null; volume=null; volumes=emptyList(); directory=""; listing=emptyList(); rules=emptyMap()
         treeScan=null; files=emptyList(); excludedFiles=0; selectedApps=emptySet(); inventory=null
-        output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; backupVerified=false;lastVault=null
+        retryScan=false; output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; backupVerified=false;lastVault=null
         stage="대기";status="원본을 선택하세요."
     }
     fun mark(path:String,selected:Boolean) {
@@ -109,6 +114,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         rules=AdbSelection.change(rules,path,selected)
     }
     fun browse(relay: RelayModel, path:String?=null) = work("ADB 폴더 확인") {
+        retryScan=false
         attemptedPath=path?.let { "/$it" } ?: "내부 저장소"
         val conn=if(page==1) relay.backupConnection() else adb ?: relay.backupConnection()
         previewConnection=conn
@@ -120,7 +126,9 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             Triple(mounted,vol,nodes.sortedWith(compareBy<AdbNode> { !it.directory }.thenBy { it.name.lowercase() }))
         }
         if(adb?.target!==conn.target || adb?.current!=true || volume!=result.second || volumes!=result.first){
-            rules=emptyMap(); treeScan=null; files=emptyList(); excludedFiles=0
+            val sameLocal=adb?.sameDevice==true && conn.sameDevice && volume==result.second && volumes==result.first
+            if(!sameLocal)rules=emptyMap()
+            treeScan=null; files=emptyList(); excludedFiles=0
             if(!conn.sameDevice) { selectedApps=emptySet(); output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; inventory=null }
         }
         adb=conn; volumes=result.first; volume=result.second; directory=path ?: result.first.first().path.trimStart('/'); listing=result.third
@@ -136,6 +144,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         val snapshot=rules.toMap()
         treeScan=null
         work("선택한 폴더 분석") {
+            retryScan=true
             conn.cancelled=false
             val scan=withContext(Dispatchers.IO) {
                 require(volumes == conn.volumes()){"저장소가 변경됐습니다."}
@@ -143,7 +152,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     .also { require(volumes==conn.volumes()){"저장소가 변경됐습니다."} }
             }
             treeScan=scan
-            stage="분석 완료"; status="ADB 파일 ${scan.files.size}개 · 제외 ${scan.skips.size}건"
+            retryScan=false
+            val missed=scan.skips.count { it.reason.startsWith("ADB 응답 중단") }
+            stage=if(missed==0)"분석 완료" else "일부 항목 미확인"
+            status="ADB 파일 ${scan.files.size}개 · 제외 ${scan.skips.size}건"
             page=3
         }
     }
@@ -218,6 +230,13 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         job = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { operation() }
             catch (e: CancellationException) { stage = "취소"; status = "작업 중단. 미완성 결과를 사용하지 마세요. 새 폴더의 검증된 파일 외에 남은 파일을 확인하세요."; throw e }
+            catch (e: AdbQueryInterrupted) { stage="실패"; status=e.message.orEmpty() }
+            catch (e: SourceChanged) { stage="실패"; status="연결 상태가 바뀌었습니다. 무선 ADB를 확인하고 원본 기기를 다시 선택하세요." }
+            catch (e: java.io.EOFException) {
+                stage="실패"
+                status=if(label=="암호화·저장") "원본 또는 검증 데이터가 중간에 끊겨 백업을 완료하지 못했습니다. 선택 확인 후 다시 시도하세요."
+                    else "데이터가 끝까지 도착하지 않았습니다. 연결과 원본을 확인하고 다시 시도하세요."
+            }
             catch (e: Exception) { stage = "실패"; status = "작업 실패: " + e.javaClass.simpleName + (e.message?.take(160)?.let { ": $it" } ?: "") }
             finally { previewConnection=null; active = false }
         }
@@ -818,6 +837,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                 3 -> {
                     summary()
                     Text("암호화 후 크기는 원본과 다를 수 있습니다. 압축, 목록 및 검증 정보가 포함됩니다.")
+                    val interrupted=tree?.skips?.count { it.reason.startsWith("ADB 응답 중단") }?:0
+                    if(interrupted>0) Text("ADB 응답 중단으로 ${interrupted}개 항목을 확인하지 못했습니다. 다시 분석하거나 해당 항목을 제외하고 진행하세요.",color=MaterialTheme.colorScheme.error)
                     if(skipped>0) {
                         TextButton({details=!details}){Text(if(details)"제외 내역 접기" else "제외 내역 보기")}
                         if(details){
@@ -931,17 +952,25 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
         }
         if(page!=0) {
             HorizontalDivider()
-            if(page==2 && model.attemptedPath!=null && model.stage=="실패") {
-                Text("${model.attemptedPath} 열기 실패 · 기존 폴더를 유지합니다. ${model.status}",color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall,maxLines=3)
+            if(page==2 && model.adb!=null) {
+                if(model.active) Text(model.stage+"  ·  "+model.status,style=MaterialTheme.typography.bodySmall,maxLines=2)
+                if(model.stage=="실패" && live) {
+                    val failed=model.attemptedPath
+                    Text((failed?.let { "$it 열기 실패 · " } ?: "")+model.status,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall,maxLines=3)
+                    if(failed!=null)TextButton({ model.retryFolder(relay) },enabled=ready){Text("폴더 다시 열기")}
+                }
             }
-            if(page in 2..5 && !live) Text("연결이 바뀌었습니다. 원본 기기를 다시 확인하세요.",color=MaterialTheme.colorScheme.error)
+            if(page in 2..5 && !live) {
+                Text("연결이 바뀌었습니다. 원본 기기를 다시 확인하세요.",color=MaterialTheme.colorScheme.error)
+                TextButton({model.page=1},enabled=ready){Text("원본 기기 다시 확인")}
+            }
             Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) {
                 if(model.active || drive.active){
                     TextButton({if(model.active)model.cancel() else drive.stop()}){Text("작업 중단")}
                 } else {
                     TextButton({model.page=if(page in 2..5) page-1 else 0}){Text(if(page in 2..5)"이전" else "백업 홈")}
                     when(page){
-                        2-> Button({model.analyze()},enabled=ready && live && hasSelection && (model.mode!=BackupMode.FULL_ACCESSIBLE || model.inventory!=null)){ Text("선택 완료 · 분석") }
+                        2-> Button({model.analyze()},enabled=ready && live && hasSelection && (model.mode!=BackupMode.FULL_ACCESSIBLE || model.inventory!=null)){ Text(if(model.retryScan && model.stage=="실패")"선택 유지 · 다시 분석" else "선택 완료 · 분석") }
                         3-> Button({model.page=4},enabled=ready && live){Text("저장 위치 선택")}
                         4-> Button({model.page=5},enabled=ready && live && (model.output!=1 || drive.canReceive)){Text("암호 설정")}
                         5-> Button({
