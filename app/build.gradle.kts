@@ -11,22 +11,23 @@ val gitRevision = providers.environmentVariable("RELAY_GIT_SHA")
     .orElse(providers.environmentVariable("GITHUB_SHA")).orElse("0".repeat(40)).get()
 require(gitRevision.matches(Regex("[0-9a-f]{40}"))) { "Release Git SHA must have 40 lowercase hex digits" }
 val relayParallel = providers.gradleProperty("relayParallel").orNull == "true"
+val relayLab = providers.gradleProperty("relayLab").orNull == "true"
 val relayQaFixtures = providers.gradleProperty("relayQaFixtures").orNull == "true"
-require(!(relayParallel && relayQaFixtures)) { "QA fixture provider must not ship in parallel preview" }
+require(listOf(relayParallel, relayLab, relayQaFixtures).count { it } <= 1) { "QA fixture provider must not ship in parallel preview" }
 
 android {
     namespace = "kr.dot.relay"
     compileSdk = 35
     defaultConfig {
-        applicationId = if (relayParallel) "$appBaseId.parallel" else appBaseId
-        manifestPlaceholders["relayAppLabel"] = if (relayParallel) "Relay ADB · 병행 테스트" else "Relay ADB"
+        applicationId = if (relayLab) "$appBaseId.lab" else if (relayParallel) "$appBaseId.parallel" else appBaseId
+        manifestPlaceholders["relayAppLabel"] = if (relayLab) "Relay ADB · Lab" else if (relayParallel) "Relay ADB · 병행 테스트" else "Relay ADB"
         minSdk = 30
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 35
         versionCode = releaseCode
         versionName = releaseName
         buildConfigField("String", "RELAY_GIT_SHA", "\"$gitRevision\"")
-        buildConfigField("String", "RELAY_BUILD_ID", "\"${if (relayParallel) "relay-parallel" else "relay"}-$releaseCode-$gitRevision\"")
+        buildConfigField("String", "RELAY_BUILD_ID", "\"${if (relayLab) "relay-lab" else if (relayParallel) "relay-parallel" else "relay"}-$releaseCode-$gitRevision\"")
         buildConfigField("String", "RELAY_ADB_ENGINE", "\"${releaseIdentity["adbEngine"]}\"")
         buildConfigField("String", "RELAY_RELEASE_CHANNEL", "\"${releaseIdentity["releaseChannel"]}\"")
         @Suppress("UNCHECKED_CAST")

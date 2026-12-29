@@ -142,6 +142,22 @@ class DriveStorageProvider(private val accessToken: () -> String, private val tr
         require(item.optJSONObject("capabilities")?.optBoolean("canAddChildren") == true) { "Selected folder is not writable" }
         return item
     }
+    /** Only after the account owner explicitly approves creating/reusing the app folder. */
+    fun homeFolder(): JSONObject {
+        val mime="application/vnd.google-apps.folder"
+        val query="'root' in parents and trashed = false and mimeType = '$mime' and appProperties has { key='relayHome' and value='1' }"
+        val found=success(request("GET",URI(base+"files?q="+enc(query)+"&fields=nextPageToken,incompleteSearch,files(id)&spaces=drive&pageSize=2"))).json()
+        val rows=found.getJSONArray("files")
+        require(!found.optBoolean("incompleteSearch") && found.optString("nextPageToken").isEmpty() && rows.length()<=1) {
+            "폴더를 직접 선택하세요."
+        }
+        val id=if(rows.length()==1) rows.getJSONObject(0).getString("id") else {
+            val body=JSONObject().put("name","Relay ADB").put("mimeType",mime)
+                .put("appProperties",JSONObject().put("relayHome","1")).toString().toByteArray()
+            success(request("POST",URI(base+"files?fields=id"),mapOf("Content-Type" to "application/json"),body)).json().getString("id")
+        }
+        return folder(DriveProtocol.id(id))
+    }
     fun createFolder(parentId: String, name: String): JSONObject {
         folder(parentId)
         require(name.isNotBlank() && name.length <= 200 && name.none { it.isISOControl() || it == '/' || it == '\\' })

@@ -21,6 +21,10 @@
         android:authorities="${applicationId}.backups" android:exported="false" android:grantUriPermissions="true">
         <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/relay_backup_paths"/>
     </provider>
+    <provider android:name=".VaultProvider"
+        android:authorities="${applicationId}.vault" android:exported="false" android:grantUriPermissions="true">
+        <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/relay_vault_paths"/>
+    </provider>
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>

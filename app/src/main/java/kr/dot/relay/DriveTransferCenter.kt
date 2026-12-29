@@ -111,13 +111,19 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
     }
     fun attach(d: DriveDestination) = work("선택된 폴더 검증") {
         val p=d.provider(); val id=d.folderId; val label=d.accountEmail
-        val info = withContext(Dispatchers.IO) { p.folder(id) }
+        val info = try { withContext(Dispatchers.IO) {
+            require(p.account().getString("permissionId")==d.binding())
+            p.folder(id)
+        } } catch(e:Exception) { d.disconnect(); throw e }
         // Changing account/folder invalidates the live upload session, not user files.
         if (folderId != id || destination?.binding() != d.binding()) { downloadRow = null; downloadedVerified=false; hasDownload = false; rows = emptyList(); nextPage = null; moreAvailable = false }
         destination?.disconnect(); destination=d
         provider = p; connected=true; folderId = id; folderName = info.getString("name"); account = label
         status = "선택 폴더 확인 완료"
     }
+    val canReceive get() = connected && !active && vaultReady && !vaultPending && !vaultBlocked && artifact==null
+    fun boundTo(approved:DriveDestination?) = approved!=null && approved===destination && canReceive
+    fun approvedDestination() = destination.takeIf { canReceive }
     fun disconnect() {
         if (active) return
         destination?.disconnect(); destination=null; provider = null; connected=false; rows = emptyList()
@@ -158,7 +164,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         downloadedVerified=false;hasDownload=false;downloadRow=null
         status = "새 폴더 선택 완료"
     }
-    fun prepare(uri: Uri, password: CharArray) {
+    fun prepare(uri: Uri, password: CharArray, autoUpload:Boolean=false) {
         if (active || !vaultReady || vaultPending || vaultBlocked) { password.fill('\u0000'); return }
         // A failed replacement must never leave the preceding file available to send.
         staged?.delete(); staged = null; artifact = null; session = null
@@ -187,9 +193,12 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
             }
             staged?.delete(); staged = result.file; artifact = result; session = null
             status = "암호화 및 체크섬 검증 완료. 업로드 승인 대기."
+            if(autoUpload) uploadVerified()
         }
     }
-    fun upload() = work("Drive 업로드") {
+    fun upload() = work("Drive 업로드") { uploadVerified() }
+    private suspend fun uploadVerified() {
+        status="Drive 전송 준비 중"
         val p = provider ?: throw DriveAuthorizationRequired()
         val a = artifact ?: throw IOException("검증 패키지 없음")
         networkAllowed()
@@ -201,6 +210,7 @@ internal class DriveTransferModel(app: Application) : AndroidViewModel(app) {
         val result = withContext(Dispatchers.IO) {
             val ctx = currentCoroutineContext()
             val response = p.upload(uploadSession,a,{ done,size -> moved(done,size) },{ ctx.ensureActive(); networkAllowed() })
+            status="원격 파일 및 SHA-256 확인 중"
             p.verifyUpload(response,a,uploadSession)
         }
         withContext(Dispatchers.IO){vault.clear()}

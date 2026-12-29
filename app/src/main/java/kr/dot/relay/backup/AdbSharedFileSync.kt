@@ -58,6 +58,21 @@ object AdbSharedFileSync {
     ): InputStream {
         try {
             SharedFilePathPolicy.requireAllowed(canonicalPath, userId)
+        } catch (e: Exception) { runCatching(onClose); throw e }
+        return receiveChecked(input, commands, canonicalPath, declaredBytes, onClose)
+    }
+
+    internal fun openTreeFile(input: InputStream, commands: OutputStream, volume: SharedVolume,
+                              relative: String, length: Long, close: () -> Unit): InputStream {
+        val path = volume.absolute(relative)
+        val node = AdbNode(relative.substringAfterLast('/'),0x8000,length,0)
+        require(node.exclusion == null && volume.exportReason(relative)==null)
+        return receiveChecked(input, commands, path, length, close)
+    }
+
+    private fun receiveChecked(input: InputStream, commands: OutputStream, canonicalPath: String,
+                               declaredBytes: Long, onClose: () -> Unit): InputStream {
+        try {
             require(declaredBytes >= 0)
             val path = canonicalPath.toByteArray(Charsets.UTF_8)
             commands.write("RECV".toByteArray(Charsets.US_ASCII))
