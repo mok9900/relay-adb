@@ -55,9 +55,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     private var job: Job? = null
     var writtenBytes by mutableStateOf(0L); private set
     var plannedBytes by mutableStateOf(0L); private set
+    private var previewConnection:SharedConnection?=null
     fun cancel() {
         treeCancelled.set(true)
-        val conn = adb
+        val conn = previewConnection ?: adb
         conn?.cancelled = true
         job?.cancel()
         if(conn!=null) viewModelScope.launch(Dispatchers.IO) { conn.interrupt() }
@@ -110,6 +111,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
     fun browse(relay: RelayModel, path:String?=null) = work("ADB 폴더 확인") {
         attemptedPath=path?.let { "/$it" } ?: "내부 저장소"
         val conn=if(page==1) relay.backupConnection() else adb ?: relay.backupConnection()
+        previewConnection=conn
         conn.cancelled=false
         val result=withContext(Dispatchers.IO) {
             val mounted=conn.volumes()
@@ -117,7 +119,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             val nodes=conn.access(vol).list(path ?: mounted.first().path.trimStart('/'))
             Triple(mounted,vol,nodes.sortedWith(compareBy<AdbNode> { !it.directory }.thenBy { it.name.lowercase() }))
         }
-        if(adb?.target!==conn.target || adb?.current!=true || volume!=result.second){
+        if(adb?.target!==conn.target || adb?.current!=true || volume!=result.second || volumes!=result.first){
             rules=emptyMap(); treeScan=null; files=emptyList(); excludedFiles=0
             if(!conn.sameDevice) { selectedApps=emptySet(); output=0; pendingShare=false; attemptedPath=null; settingsIncluded=false; mode=BackupMode.CUSTOM; inventory=null }
         }
@@ -217,7 +219,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
             try { operation() }
             catch (e: CancellationException) { stage = "취소"; status = "작업 중단. 미완성 결과를 사용하지 마세요. 새 폴더의 검증된 파일 외에 남은 파일을 확인하세요."; throw e }
             catch (e: Exception) { stage = "실패"; status = "작업 실패: " + e.javaClass.simpleName + (e.message?.take(160)?.let { ": $it" } ?: "") }
-            finally { active = false }
+            finally { previewConnection=null; active = false }
         }
     }
 
@@ -330,7 +332,8 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     journal.update(id,BackupJobState.ENCRYPTING,0)
                     val coroutine = currentCoroutineContext()
                     plannedBytes = total; writtenBytes = 0L
-                    val watched = sources.map { src -> PortableBackup.Source(src.path,src.length) {
+                    val watched = sources.mapIndexed { index,src -> PortableBackup.Source(src.path,src.length) {
+                        status="원본 읽기 및 암호화  ${index+1} / ${sources.size}  ·  ${src.length} B"
                         object : java.io.FilterInputStream(src.open()) {
                             override fun read(): Int { coroutine.ensureActive(); return super.read().also { if(it>=0) writtenBytes++ } }
                             override fun read(b:ByteArray,off:Int,len:Int): Int {
@@ -344,6 +347,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                     } ?: throw IOException("선택 저장소를 열 수 없습니다.")
                     journal.update(id,BackupJobState.VERIFYING,0)
                     stage="암호화 파일 검증"
+                    status="저장한 패키지 전체를 다시 읽어 원본 해시와 대조합니다."
                     val checked = (tmp?.inputStream() ?: resolver.openInputStream(requireNotNull(uri)))?.use {
                         PortableBackup.verify(object:java.io.FilterInputStream(it) {
                             override fun read(): Int { coroutine.ensureActive(); return super.read() }
@@ -868,7 +872,7 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             OutlinedButton({model.page=9},enabled=ready){Text("복원 테스트 열기")}
                         }
                     }
-                    if(model.output==1) {
+                    if(model.output==1 && model.backupVerified) {
                         Text(drive.status)
                         if(drive.active && drive.total>0) {
                             LinearProgressIndicator(progress={(drive.progress.toDouble()/drive.total).toFloat().coerceIn(0f,1f)},modifier=Modifier.fillMaxWidth())
@@ -912,6 +916,10 @@ internal class BackupCenterModel(app: Application) : AndroidViewModel(app) {
                             TextButton({model.verifyRestore(vaultUri(context,f),password.toCharArray());password="";model.page=8},enabled=ready && password.isNotEmpty()){Text("검증 및 복원")}
                             TextButton({shareVault(context,f)},enabled=ready){Text("공유")}
                         }
+                        if(drive.canReceive)TextButton({
+                            drive.prepare(vaultUri(context,f),password.toCharArray())
+                            password=""; model.page=10
+                        },enabled=ready && password.length>=12){Text("Drive 전송 준비 · 검증 후 별도 승인")}
                         HorizontalDivider()
                     }
                     BackupSharePanel(password,{password=""},!ready)

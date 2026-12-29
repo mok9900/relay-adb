@@ -27,7 +27,11 @@ class AdbTreeTest {
         }
         data.writeBytes("DONE");data.write(ByteArray(16))
         val out=ByteArrayOutputStream()
-        val node=AdbListProtocol.list(bytes.toByteArray().inputStream(),out,"/").single()
+        val split=object:java.io.FilterInputStream(bytes.toByteArray().inputStream()){
+            override fun read():Int=error("single-byte read is not portable")
+            override fun read(b:ByteArray,off:Int,len:Int)=super.read(b,off,minOf(3,len))
+        }
+        val node=AdbListProtocol.list(split,out,"/").single()
         assertTrue(node.regular);assertEquals(4294967295L,node.size);assertEquals(name,node.name)
         assertEquals(9,out.size())
         assertThrows(EOFException::class.java) {
@@ -73,6 +77,10 @@ class AdbTreeTest {
     }
     @Test fun pathBoundary() {
         assertEquals("/",root.absolute(""))
+        assertEquals("",root.location("/"))
+        assertEquals("storage/emulated/10/DCIM",root.location("/sdcard/DCIM/"))
+        assertThrows(IllegalArgumentException::class.java){root.location("/../etc")}
+        assertThrows(IllegalArgumentException::class.java){root.location("/storage/emulated/0/")}
         assertEquals("/system",root.absolute("system"))
         for(value in listOf("../data","a/..","/data","a//b","x\u0000y","x\ny","dir\\x"))
             assertThrows(IllegalArgumentException::class.java){root.absolute(value)}

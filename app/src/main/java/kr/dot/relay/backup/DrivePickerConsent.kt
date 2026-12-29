@@ -46,6 +46,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
     var selection by remember { mutableStateOf<DriveDestination?>(null) }
     var create by remember { mutableStateOf<FolderApproval?>(null) }
     var useHome by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var diagnostic by remember { mutableStateOf("권한 미확인") }
     var step by remember { mutableStateOf("Google Play 서비스 확인됨") }
     fun clearPending() {
         selection?.disconnect()
@@ -87,6 +88,11 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
         if(!alive)return
         busy=true
         step="계정 선택 후 Drive 권한 확인"
+        val rawPicker=result.tokenResponseParams?.getString("picked_file_ids")
+        val returned=rawPicker?.split(',')?.count { it.isNotBlank() }
+        diagnostic="drive.file "+(if(result.grantedScopes.orEmpty().contains(DriveProtocol.SCOPE))"확인" else "미확인")+
+            " · 접근 토큰 "+(if(result.accessToken.isNullOrBlank())"없음" else "수신")+
+            " · 폴더 선택 결과 "+(if(useHome)"전용 폴더" else returned?.toString() ?: "반환 없음")
         val consent=try { DriveConsent.accept(result.accessToken,result.grantedScopes.orEmpty()) }
         catch(e:Exception) {
             busy=false
@@ -94,7 +100,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
                 else "필요한 drive.file 권한이 확인되지 않았습니다. 계정 동의를 다시 진행하세요."
             return
         }
-        val picked=pickedFolderId(result.tokenResponseParams?.getString("picked_file_ids"))
+        val picked=pickedFolderId(rawPicker)
         step="Drive 권한 확인됨 · 계정 조회 중"
         message="Drive API의 실제 응답을 확인하고 있습니다."
         scope.launch {
@@ -130,6 +136,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
         clearPending()
         callback(null)
         useHome=home
+        diagnostic="권한 확인 대기"
         busy=true
         step="Google 계정 및 Drive 동의 요청"
         message=if(home)"계정을 확인한 후 폴더 생성을 승인할 수 있습니다." else "Google 공식 폴더 선택기를 요청했습니다."
@@ -157,6 +164,13 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
         Text(step)
         Text(message)
+        if(!busy) {
+            Text(diagnostic,style=androidx.compose.material3.MaterialTheme.typography.bodySmall)
+            androidx.compose.material3.TextButton(onClick={
+                val clipboard=context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Drive 진단",listOf(context.packageName,step,diagnostic,message).joinToString("\n")))
+            }) { Text("민감 정보 제외하고 진단 복사") }
+        }
         create?.let { auth->
             Text("${auth.email}  /  내 드라이브  /  Relay ADB")
             Button(enabled=enabled && !busy,onClick={create=null;verifyFolder(auth,null)}) { Text("전용 폴더 사용 · 없으면 만들기") }
@@ -170,7 +184,7 @@ fun DrivePickerConsent(onDestination: (DriveDestination?) -> Unit, enabled: Bool
                 callback(destination)
             }) { Text("이 폴더 사용 승인") }
         }
-        Button(enabled=enabled && !busy,onClick={authorize(false)}) {Text("Google 계정 및 폴더 선택")}
+        Button(enabled=enabled && !busy,onClick={authorize(false)}) {Text(if(create!=null)"폴더 다시 선택" else "Google 계정 및 폴더 선택")}
         OutlinedButton(enabled=enabled && !busy,onClick={authorize(true)}) {Text("내 드라이브 전용 폴더 사용")}
         if(create!=null || selection!=null) OutlinedButton(enabled=enabled && !busy,onClick={
             clearPending();step="선택 취소";message="앱에 저장 위치를 연결하지 않았습니다."

@@ -28,6 +28,8 @@ import kr.dot.relay.backup.*
     var query by rememberSaveable(dir) { mutableStateOf("") }
     var hidden by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableIntStateOf(0) }
+    var address by rememberSaveable(dir) { mutableStateOf(vol.absolute(dir)) }
+    var editAddress by rememberSaveable(dir) { mutableStateOf(false) }
     var review by rememberSaveable { mutableStateOf(false) }
     val labels=listOf("이름순","최신순","크기순")
     val visible=remember(dir,rows,query,hidden,sort) {
@@ -59,7 +61,18 @@ import kr.dot.relay.backup.*
             TextButton({open(target)},enabled=enabled){Text("$segment  ›")}
         }
     }
-    Text(vol.absolute(dir),style=MaterialTheme.typography.bodySmall)
+    TextButton({editAddress=!editAddress},enabled=enabled) {
+        Text(vol.absolute(dir)+"   ·   경로 입력",style=MaterialTheme.typography.bodySmall)
+    }
+    if(editAddress) {
+        val target=runCatching { vol.location(address) }.getOrNull()
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            OutlinedTextField(address,{address=it},singleLine=true,isError=target==null,
+                label={Text("폴더 절대 경로")},modifier=Modifier.weight(1f))
+            TextButton({target?.let{open(it)}},enabled=enabled && target!=null){Text("이동")}
+        }
+        Text("상위 폴더가 열리지 않아도 정확한 하위 경로를 입력하면 ADB에서 읽을 수 있는지 확인합니다.",style=MaterialTheme.typography.bodySmall)
+    }
     Row(verticalAlignment=Alignment.CenterVertically) {
         OutlinedTextField(query,{query=it},singleLine=true,label={Text("이 폴더 검색")},modifier=Modifier.weight(1f))
         TextButton({sort=(sort+1)%3}) { Text(labels[sort]) }
@@ -119,11 +132,12 @@ import kr.dot.relay.backup.*
     Text("목록 ${visible.size} / ${rows.size}개 · 폴더를 눌러 열고 체크하거나 길게 눌러 선택하세요. 전체 선택은 검색과 무관하게 하위 항목을 포함합니다.",style=MaterialTheme.typography.bodySmall)
     if(rules.containsKey("")) Text("최상위 / 에서 읽기 가능한 지원 파일을 찾습니다. 앱 비공개 영역, 인증 자료, 가상 파일, 링크는 제외합니다. 오래 걸릴 수 있습니다.")
     TextButton({review=!review}) {Text("포함 ${rules.values.count { it }}개 · 제외 ${rules.values.count { !it }}개   "+if(review)"접기" else "선택 보기")}
-    if(review) LazyColumn(Modifier.height(220.dp)) { items(rules.entries.toList()) { (path,include)->
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            Text((if(include)"포함   " else "제외   ")+"/$path",Modifier.weight(1f))
-            TextButton({model.mark(path,!include)},enabled=enabled){Text(if(include)"빼기" else "포함")}
+    if(review) LazyColumn(Modifier.height(220.dp)) {
+        items(rules.entries.toList()) { (path,include)->
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                Text((if(include)"포함   " else "제외   ")+"/$path",Modifier.weight(1f))
+                TextButton({model.mark(path,!include)},enabled=enabled){Text(if(include)"빼기" else "포함")}
+            }
         }
-    }
     }
 }

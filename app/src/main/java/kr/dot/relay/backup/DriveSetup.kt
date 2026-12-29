@@ -32,7 +32,7 @@ internal fun driveClientIdentity(context: Context): String {
             runCatching { driveClientIdentity(context) }.getOrDefault("설치 앱의 인증서 확인 실패")
         }
         SelectionContainer { Text(identity) }
-        Text("같은 Google Cloud 프로젝트에서 Drive API와 Google Picker API를 켜고 위 패키지명과 SHA-1로 Android 클라이언트를 등록하세요. 정식판과 병행판의 등록 정보는 다릅니다.")
+        Text("같은 Google Cloud 프로젝트에서 Drive API와 Google Picker API를 켜고 위 패키지명과 SHA-1로 Android 클라이언트를 등록하세요. 정식판, 병행판과 Lab의 등록 정보는 다릅니다.")
         Text("요청 범위 · " + DriveProtocol.SCOPE + "\n직접 연결이 어려우면 파일 선택기 또는 저장한 백업 공유를 이용하세요.")
     }
 }
@@ -45,7 +45,7 @@ internal fun driveFailureHint(error: Exception?): String = when (error) {
         else -> "Drive 요청 실패(HTTP " + error.status + "). 원본은 그대로입니다."
     }
     is ApiException -> when (error.statusCode) {
-        CommonStatusCodes.DEVELOPER_ERROR -> "Google 설정 오류(10). 아래 등록 정보의 패키지명과 SHA-1, OAuth 테스트 사용자를 확인하세요."
+        CommonStatusCodes.DEVELOPER_ERROR -> "Google 설정 오류(10). 이 앱의 OAuth 등록 정보에서 패키지명과 SHA-1, OAuth 테스트 사용자를 확인하세요."
         CommonStatusCodes.NETWORK_ERROR -> "Google 연결 오류(7). 네트워크를 확인하세요."
         CommonStatusCodes.CANCELED -> "Google 동의를 취소했습니다."
         else -> "Google 승인 실패(" + error.statusCode + "). OAuth 등록 및 계정 권한을 확인하세요."

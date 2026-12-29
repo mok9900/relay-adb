@@ -5,6 +5,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.IOException
 import java.net.URLConnection
+import java.nio.ByteOrder
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
@@ -20,6 +21,15 @@ internal data class SharedVolume(val path: String, val label: String, val user:I
         val value = if (relative.isEmpty()) path else path.trimEnd('/') + "/" + relative
         require(value.toByteArray().size <= 1024)
         return value
+    }
+    fun location(address:String):String {
+        require(path=="/" && address.startsWith("/")) { "절대 경로를 입력하세요." }
+        val value=address.trimEnd('/').removePrefix("/")
+        val relative=if(value=="sdcard" || value.startsWith("sdcard/"))
+            "storage/emulated/$user"+value.removePrefix("sdcard") else value
+        absolute(relative)
+        require(browseReason(relative)==null) { "다른 사용자 경로입니다." }
+        return relative
     }
     fun browseReason(relative:String):String? {
         val full = absolute(relative)
@@ -75,17 +85,21 @@ internal object AdbListProtocol {
         output.flush()
         val result = ArrayList<AdbNode>()
         val tag = ByteArray(4)
-        fun number() = Integer.reverseBytes(data.readInt())
+        // AdbInputStream.read() returns a signed byte on some libadb versions.
+        // Bulk readFully also handles a DENT header split across remote writes.
+        val header=ByteArray(16)
+        val fields=ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
         var budget = 8_000_000
         while (true) {
             data.readFully(tag)
             when (String(tag, StandardCharsets.US_ASCII)) {
                 "DONE" -> { data.readFully(ByteArray(16)); return result }
                 "DENT" -> {
-                    val mode = number()
-                    val size = number().toLong() and 0xffffffffL
-                    val time = number().toLong() and 0xffffffffL
-                    val length = number()
+                    data.readFully(header)
+                    val mode = fields.getInt(0)
+                    val size = fields.getInt(4).toLong() and 0xffffffffL
+                    val time = fields.getInt(8).toLong() and 0xffffffffL
+                    val length = fields.getInt(12)
                     require(length in 1..1024 && result.size < 100_000 && length <= budget) { "목록 형식 또는 용량 한도 초과" }
                     budget -= length
                     val raw = ByteArray(length)
@@ -143,6 +157,7 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
     val unseen = rules.filterValues { it }.keys.toMutableSet()
     val prefix = "files/tree/" + volume.label
     val includes = mutableSetOf<String>()
+    val mountOnly=unseen.all { it.matches(Regex("""storage/(?:emulated/[0-9]+|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})(/.*)?""")) }
     for (key in unseen) {
         var p = key
         while (p.isNotEmpty()) { p = p.substringBeforeLast('/',""); includes += p }
@@ -161,14 +176,17 @@ internal fun scanAdbTree(volume: SharedVolume, rules: Map<String,Boolean>, acces
         val rows = try {
             // Do not require read permission on traversal-only parents of a known storage root.
             if (!AdbSelection.selected(parent,rules) && parent in setOf("","storage","storage/emulated") &&
-                rules.filterValues { it }.keys.all { it.matches(Regex("""storage/(?:emulated/[0-9]+|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})(/.*)?""")) }) {
+                mountOnly) {
                 rules.filterValues { it }.keys.filter { AdbSelection.below(it,parent) && it!=parent }
                     .map { it.removePrefix(if(parent.isEmpty()) "" else "$parent/").substringBefore('/') }.distinct()
                     .map { AdbNode(it,0x4000,0,0) }
             } else access.list(parent)
         } catch (e: SourceDenied) {
             if (parent.isEmpty()) throw e
-            skip(dir,"폴더 읽기 거부"); continue
+            skip(dir,"폴더 읽기 거부")
+            // Some builds allow searching an intermediate folder but block its enumeration.
+            if(volume.path=="/" && parent=="storage/emulated") listOf(AdbNode(volume.user.toString(),0x4000,0,0))
+            else continue
         }
         if(unseen.remove(parent))foundSelection=true
         dirs += SafTreeDirectory(dir,rows.isEmpty())
